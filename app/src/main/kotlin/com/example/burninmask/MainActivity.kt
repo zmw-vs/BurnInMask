@@ -27,10 +27,20 @@ class MainActivity : Activity() {
 
     private var baseRgb = Color.parseColor("#000000")
     private var alpha = 255
+    private var warnedNotRunning = false
+    private val createdAt = System.currentTimeMillis()
+
+    private enum class ServiceState { ON, OFF, NOT_RUNNING }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+
+        // 冷启动（进程被强制停止 / 划掉最近任务后重新进入）：清掉残留的编辑态。
+        // 否则服务重启后会一直停在编辑态，前台窗口事件不再驱动遮罩显示。
+        if (savedInstanceState == null) {
+            Prefs.setEditing(this, false)
+        }
 
         statusText = findViewById(R.id.statusText)
         targetText = findViewById(R.id.targetText)
@@ -212,15 +222,38 @@ class MainActivity : Activity() {
     }
 
     private fun refreshUI() {
-        val on = isServiceOn()
-        statusText.text = if (on) {
-            "无障碍服务：已开启 ✓"
-        } else {
-            "无障碍服务：未开启 ✗（点下方按钮开启）"
+        // 三态：设置里未开启 / 设置已开启但服务没在跑（崩溃、强停后系统残留 enabled 记录）/ 正常
+        val state = serviceState()
+        when (state) {
+            ServiceState.ON -> {
+                statusText.text = "无障碍服务：已开启 ✓"
+                statusText.setBackgroundColor(Color.parseColor("#E8F5E9"))
+            }
+            ServiceState.OFF -> {
+                statusText.text = "无障碍服务：未开启 ✗（点下方按钮开启）"
+                statusText.setBackgroundColor(Color.parseColor("#FFEBEE"))
+            }
+            ServiceState.NOT_RUNNING -> {
+                statusText.text = "无障碍服务：已开启但服务未运行 ✗（程序曾被强制停止，需到设置里关闭再重新开启）"
+                statusText.setBackgroundColor(Color.parseColor("#FFF3E0"))
+                // 刚启动时系统可能还在绑定服务，给 3 秒宽限避免误报；
+                // 从设置页返回后 onResume 会再走一次，此时提示才生效。
+                if (!warnedNotRunning && System.currentTimeMillis() - createdAt > 3000) {
+                    warnedNotRunning = true
+                    android.app.AlertDialog.Builder(this)
+                        .setTitle("无障碍服务需要重新开启")
+                        .setMessage(
+                            "程序被完全退出后，系统会停止无障碍服务，但设置里的开关记录可能还在。" +
+                                "配置数据没有丢失，请到系统设置把「烧屏遮罩」关闭再重新打开，遮罩即可恢复。"
+                        )
+                        .setPositiveButton("去设置") { _, _ ->
+                            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                        }
+                        .setNegativeButton("稍后", null)
+                        .show()
+                }
+            }
         }
-        statusText.setBackgroundColor(
-            Color.parseColor(if (on) "#E8F5E9" else "#FFEBEE")
-        )
 
         val targets = Prefs.getTargets(this)
         targetText.text = if (targets.isEmpty()) {
@@ -321,15 +354,33 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun isServiceOn(): Boolean {
+    /**
+     * 检查服务真实状态。只看 ENABLED_ACCESSIBILITY_SERVICES 会误报：程序被强制停止 /
+     * 服务崩溃后，系统把服务列入 Crashed services，但设置记录可能仍在，导致 UI 显示
+     * "已开启 ✓"、配置也在，实际上服务并未绑定，收不到任何窗口事件 → 遮罩不出现。
+     */
+    private fun serviceState(): ServiceState {
         val flat = Settings.Secure.getString(
             contentResolver,
             Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-        ) ?: return false
-        return flat.split(':').any {
+        ) ?: return ServiceState.OFF
+        val enabled = flat.split(':').any {
             it.contains(packageName, ignoreCase = true) &&
                 it.contains("MaskAccessibilityService", ignoreCase = true)
         }
+        if (!enabled) return ServiceState.OFF
+        return if (isServiceRunning()) ServiceState.ON else ServiceState.NOT_RUNNING
+    }
+
+    /** getRunningServices 对自身应用可见；检测失败时按"正常"处理，避免误报干扰用户。 */
+    private fun isServiceRunning(): Boolean = try {
+        val am = getSystemService(ACTIVITY_SERVICE) as android.app.ActivityManager
+        @Suppress("DEPRECATION")
+        am.getRunningServices(Integer.MAX_VALUE).any {
+            it.service.className == MaskAccessibilityService::class.java.name
+        }
+    } catch (_: Exception) {
+        true
     }
 
     private fun appLabel(pkg: String): String = try {

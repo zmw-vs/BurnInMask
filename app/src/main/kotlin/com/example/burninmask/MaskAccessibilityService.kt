@@ -83,8 +83,13 @@ class MaskAccessibilityService : AccessibilityService() {
         appliedOrientation = Prefs.orientation(this)
         activePackage = Prefs.getActivePkg(this).ifEmpty { null }
         // 服务启动时：编辑态优先加载显式编辑目标；否则按运行时归属加载
-        val startPkg = if (cachedEditing && cachedEditPkg.isNotEmpty()) cachedEditPkg else activePackage
-        startPkg?.let { loadLayoutFor(it, appliedOrientation, seedIfEmpty = !cachedEditing) }
+        val startPkg = if (cachedEditing) cachedEditPkg else activePackage
+        // 服务重启时只在该应用确实存过布局时预加载：
+        // 绝不因"该方向无配置"清空工作副本，也绝不把当前工作副本当种子写进新方向槽位
+        // （否则会把上一次的布局污染到另一个方向 / 另一个应用）。
+        if (startPkg != null && Prefs.hasConfig(this, startPkg, appliedOrientation)) {
+            loadLayoutFor(startPkg, appliedOrientation)
+        }
         Prefs.register(this, prefListener)
         refresh()
         if (DEBUG_LOG) Log.d(TAG, "service connected orient=$appliedOrientation pkg=$startPkg")
@@ -104,8 +109,9 @@ class MaskAccessibilityService : AccessibilityService() {
     private fun loadCache() {
         cachedTargets = Prefs.getTargets(this)
         cachedEnabled = Prefs.isEnabled(this)
-        cachedEditing = Prefs.isEditing(this)
         cachedEditPkg = Prefs.getEditPkg(this)
+        // 编辑态必须有显式编辑目标才有意义；强停后残留的 editing=true 不能让服务卡在编辑态
+        cachedEditing = Prefs.isEditing(this) && cachedEditPkg.isNotEmpty()
     }
 
     /**
