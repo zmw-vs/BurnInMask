@@ -156,7 +156,10 @@ class MaskAccessibilityService : AccessibilityService() {
             }
             currentPackage = pkg
             showMask()
-        } else if (!isTransientWindow(cls)) {
+        } else if (isTransientWindow(pkg, cls)) {
+            // 系统临时层（音量面板、通知栏、输入法、手势层等）不代表页面切换，忽略
+            if (DEBUG_LOG) Log.d(TAG, "ignore transient: $pkg cls=$cls")
+        } else {
             // 非目标 App 的真实窗口切换：即时隐藏（不依赖定时器，避免冻结导致失效）
             currentPackage = pkg
             if (inTarget && !cachedEditing) {
@@ -167,22 +170,52 @@ class MaskAccessibilityService : AccessibilityService() {
                 setVisible(false)
             }
         }
-        // transient 窗口（系统悬浮层/弹窗）直接忽略，不打印高频日志
+        // transient 窗口不更新 currentPackage、不改 inTarget、不动遮罩，零额外开销
     }
 
     /**
-     * 系统悬浮层/临时窗口不代表页面切换，忽略。
-     * 三星 sidegesturepad 等系统组件派发 className=android.widget.FrameLayout 的事件，
-     * 若当作页面切换会导致遮罩误隐藏。通用控件层（android.view./android.widget.）
-     * 一律忽略；Launcher(xxx.Launcher)、普通 Activity 是具体类名，保留为真实切换。
+     * 系统悬浮层/临时窗口不代表页面切换，必须忽略，否则在目标 App 内调音量、
+     * 下拉通知栏、弹输入法时遮罩会被误判为"离开"而消失，且 leaveSuppressUntil
+     * 还会抑制后续目标事件，导致遮罩一直不回来。
+     *
+     * 判据（纯字符串，无 Binder 调用、无轮询、无定时器）：
+     * 1. 系统 UI 层包名：SystemUI、框架 android、系统服务进程。
+     * 2. 通用控件/系统类名前缀：android.view./android.widget./android.app./ 等。
+     * 3. 面板/弹窗类名关键字：Volume*、Dialog、PopupWindow、Toast、BottomSheet、
+     *    输入法、状态栏、锁屏等系统层。
+     *
+     * Launcher(xxx.Launcher)、普通 Activity、系统设置(com.android.settings) 是
+     * 具体类名/真实应用，保留为真实切换，确保退出目标 App 仍能即时隐藏。
      */
-    private fun isTransientWindow(cls: String): Boolean =
-        cls.contains("Dialog", true) ||
+    private fun isTransientWindow(pkg: String, cls: String): Boolean {
+        if (pkg == "android" ||
+            pkg.startsWith("com.android.systemui") ||
+            pkg.startsWith("com.android.server.") ||
+            pkg.startsWith("com.android.internal.") ||
+            pkg.contains("systemui", true) ||
+            pkg.contains("sidegesturepad", true) ||
+            pkg.contains("soundassistant", true) ||
+            pkg.contains("volume", true)
+        ) return true
+
+        if (cls.startsWith("android.view.") ||
+            cls.startsWith("android.widget.") ||
+            cls.startsWith("android.app.") ||
+            cls.startsWith("android.inputmethodservice.") ||
+            cls.startsWith("com.android.internal.") ||
+            cls.startsWith("com.android.systemui.")
+        ) return true
+
+        return cls.contains("Volume", true) ||
+            cls.contains("Dialog", true) ||
             cls.contains("PopupWindow", true) ||
             cls.contains("Toast", true) ||
             cls.contains("BottomSheet", true) ||
-            cls.startsWith("android.view.") ||
-            cls.startsWith("android.widget.")
+            cls.contains("InputMethod", true) ||
+            cls.contains("StatusBar", true) ||
+            cls.contains("NotificationPanel", true) ||
+            cls.contains("Keyguard", true)
+    }
 
     override fun onInterrupt() {}
 
@@ -369,7 +402,9 @@ class MaskAccessibilityService : AccessibilityService() {
         private const val TAG = "BurnInMask"
         // 调试日志开关：日常 false 省电，排查时改 true 重编译
         private const val DEBUG_LOG = false
-        // 退出抑制时长：覆盖按 Home 后目标 App 的残留事件（毫秒）
-        private const val LEAVE_SUPPRESS_MS = 800L
+        // 退出抑制时长：覆盖按 Home / 切到系统设置后目标 App 延迟补发的残留窗口事件。
+        // 三星 OneUI 实测补发在离开后 1~2 秒之间，800ms 不够，遮罩会重新出现在设置页。
+        // 纯时间戳比较，无定时器、无轮询、零耗电。
+        private const val LEAVE_SUPPRESS_MS = 2000L
     }
 }

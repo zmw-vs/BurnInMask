@@ -46,7 +46,7 @@ MaskAccessibilityService  ── 内存缓存 targets / enabled / editing
 | 方向判定 | `WindowManager` 读取实际显示宽高（`Prefs.orientation()`），配合 `onConfigurationChanged` 系统回调，不轮询 |
 | 布局持久化 | `layout_<pkg>_port` / `layout_<pkg>_land`，格式 `id,x,y,w,h,color|...` |
 | 编辑归属 | `edit_pkg`（用户显式点选）与 `active_pkg`（运行时前台归属）分离，避免切应用时串配置 |
-| 退出抑制 | `leaveSuppressUntil` 时间戳抑制按 Home 后目标 App 延迟补发的窗口事件（800ms，非定时器） |
+| 退出抑制 | `leaveSuppressUntil` 时间戳抑制按 Home / 切系统设置后目标 App 延迟补发的窗口事件（2000ms，覆盖三星 1~2 秒的补发；非定时器） |
 | 服务恢复 | 普通模式三态检测 + 弹窗引导；Root 模式用 `su` 写回 `enabled_accessibility_services` 让系统重新绑定 |
 
 ---
@@ -184,7 +184,8 @@ BurnInMask/
 | --- | --- | --- |
 | 进入目标 App 约 1 秒后遮罩消失 | 自身 overlay View 与系统悬浮层（如三星 `com.samsung.android.sidegesturepad` 的 `android.widget.FrameLayout`）派发窗口事件，被误判为离开 | 忽略自身包名与通用控件类名，见 `isTransientWindow()` |
 | 退出应用后遮罩不消失 | 后台冻结导致 `Handler.postDelayed` 延迟回调失效 | 已改为收到真实离开事件即时隐藏 |
-| 按 Home 后遮罩又被加回 | 目标 App 延迟补发一帧窗口事件 | 用 `leaveSuppressUntil` 时间戳抑制 800ms，不使用定时器 |
+| 按 Home 后遮罩又被加回 | 目标 App 延迟补发一帧窗口事件 | 用 `leaveSuppressUntil` 时间戳抑制 2000ms，不使用定时器 |
+| 在目标 App 内调节音量时遮罩消失 | 三星 OneUI 音量面板 `VolumeStarStandardWindow`（`com.android.systemui`，`ty=VOLUME_OVERLAY`）会主动派发 `TYPE_WINDOW_STATE_CHANGED`，包名不在监控列表且类名未命中旧过滤规则，被误判为离开；`leaveSuppressUntil` 又抑制后续目标事件，遮罩一去不回 | `isTransientWindow()` 同时按系统 UI 包名与通用控件/面板类名过滤，音量面板、通知栏、输入法等临时层一律忽略；退出抑制延长到 2000ms，覆盖三星切系统设置后 1~2 秒的延迟补发 |
 | 横屏调完，竖屏布局被覆盖 | 用方向缓存作为写入依据 | 写入方向一律实时计算，槽位按 `port`/`land` 分开 |
 | 折叠屏方向判断不准 | `configuration.orientation` 与实际显示不一致 | 改用 `WindowManager` 实际宽高判断 |
 | 完全退出（强制停止 / 划掉最近任务）后重进，配置还在但遮罩不显示 | 系统会停止无障碍服务，设置里的开关记录却可能残留，App 误报「已开启」而服务实际未绑定，收不到窗口事件 | 普通模式：三态检测服务真实运行状态并弹窗引导，到系统设置把「烧屏遮罩」关闭再重新打开，配置不会丢；Root 模式：打开 App 自动重连，无需手动；临时重连可用 `adb shell settings put secure enabled_accessibility_services com.example.burninmask/com.example.burninmask.MaskAccessibilityService` |
