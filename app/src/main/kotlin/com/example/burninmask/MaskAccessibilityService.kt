@@ -1,6 +1,7 @@
 package com.example.burninmask
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.SharedPreferences
 import android.graphics.PixelFormat
 import android.util.Log
@@ -28,6 +29,8 @@ import android.view.accessibility.AccessibilityEvent
  * 3. 方向检测用 WindowManager 实时读 + 系统配置回调，无轮询、无定时器。
  * 4. 高频日志默认关闭，仅保留关键节点。
  * 5. 隐藏时 removeView 彻底释放窗口，非目标 App 时零合成层。
+ * 6. 窗口列表只在"疑似离开"时按需查询 getWindows()，高频系统层事件用时间戳节流
+ *    （800ms），不订阅 typeWindowsChanged，无常驻唤醒。
  */
 class MaskAccessibilityService : AccessibilityService() {
 
@@ -45,6 +48,8 @@ class MaskAccessibilityService : AccessibilityService() {
     // 退出后的抑制窗口：按 Home 后目标 App 会派发一个延迟的残留窗口事件，
     // 用时间戳抑制（非定时器，进程冻结也不受影响），避免遮罩被误重新加回。
     private var leaveSuppressUntil = 0L
+    // 窗口列表查询节流时间戳：高频系统层事件不重复查 getWindows()（非定时器）
+    private var lastWindowCheck = 0L
 
     // ===== 配置内存缓存：避免每次事件都读 SharedPreferences =====
     private var cachedTargets: Set<String> = emptySet()
@@ -78,6 +83,11 @@ class MaskAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        // 让 getWindows() 能拿到当前屏幕上的交互窗口列表（分屏时两个 App 窗口都在）。
+        // 仅按需查询，不订阅 typeWindowsChanged，无常驻唤醒/轮询。
+        serviceInfo = serviceInfo.apply {
+            flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+        }
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         loadCache()
         appliedOrientation = Prefs.orientation(this)
@@ -156,36 +166,41 @@ class MaskAccessibilityService : AccessibilityService() {
             }
             currentPackage = pkg
             showMask()
-        } else if (isTransientWindow(pkg, cls)) {
-            // 系统临时层（音量面板、通知栏、输入法、手势层等）不代表页面切换，忽略
-            if (DEBUG_LOG) Log.d(TAG, "ignore transient: $pkg cls=$cls")
         } else {
-            // 非目标 App 的真实窗口切换：即时隐藏（不依赖定时器，避免冻结导致失效）
-            currentPackage = pkg
+            // 非目标窗口事件：分屏/多窗口下另一半应用、音量面板/通知栏/输入法等
+            // 系统临时层都不代表离开；只有"目标 App 窗口已不在屏幕上"才算真实切出。
             if (inTarget && !cachedEditing) {
+                val now = System.currentTimeMillis()
+                // 高频系统层事件节流，避免每个事件都查询窗口列表（省电）
+                if (isTransientWindow(pkg, cls) && now - lastWindowCheck < WINDOW_CHECK_THROTTLE_MS) {
+                    if (DEBUG_LOG) Log.d(TAG, "ignore transient: $pkg cls=$cls")
+                    return
+                }
+                lastWindowCheck = now
+                if (targetWindowStillOnScreen()) {
+                    if (DEBUG_LOG) Log.d(TAG, "ignore companion: $pkg cls=$cls")
+                    return
+                }
                 if (DEBUG_LOG) Log.d(TAG, "leave target: $pkg cls=$cls")
                 inTarget = false
-                leaveSuppressUntil = System.currentTimeMillis() + LEAVE_SUPPRESS_MS
+                leaveSuppressUntil = now + LEAVE_SUPPRESS_MS
                 activePackage?.let { saveLayoutFor(it, appliedOrientation) }
                 setVisible(false)
             }
+            // 忽略的伴随窗口不更新 currentPackage、不改 inTarget、不动遮罩
+            currentPackage = pkg
         }
-        // transient 窗口不更新 currentPackage、不改 inTarget、不动遮罩，零额外开销
     }
 
     /**
-     * 系统悬浮层/临时窗口不代表页面切换，必须忽略，否则在目标 App 内调音量、
-     * 下拉通知栏、弹输入法时遮罩会被误判为"离开"而消失，且 leaveSuppressUntil
-     * 还会抑制后续目标事件，导致遮罩一直不回来。
+     * 识别高频系统临时层，仅用于节流 getWindows() 查询（不再单独决定是否隐藏）。
+     * 是否真的离开由 targetWindowStillOnScreen() 按"目标窗口是否还在屏幕上"判定。
      *
      * 判据（纯字符串，无 Binder 调用、无轮询、无定时器）：
      * 1. 系统 UI 层包名：SystemUI、框架 android、系统服务进程。
      * 2. 通用控件/系统类名前缀：android.view./android.widget./android.app./ 等。
      * 3. 面板/弹窗类名关键字：Volume*、Dialog、PopupWindow、Toast、BottomSheet、
      *    输入法、状态栏、锁屏等系统层。
-     *
-     * Launcher(xxx.Launcher)、普通 Activity、系统设置(com.android.settings) 是
-     * 具体类名/真实应用，保留为真实切换，确保退出目标 App 仍能即时隐藏。
      */
     private fun isTransientWindow(pkg: String, cls: String): Boolean {
         if (pkg == "android" ||
@@ -215,6 +230,26 @@ class MaskAccessibilityService : AccessibilityService() {
             cls.contains("StatusBar", true) ||
             cls.contains("NotificationPanel", true) ||
             cls.contains("Keyguard", true)
+    }
+
+    /**
+     * 当前屏幕上是否仍有目标 App 的窗口（分屏 / 多窗口 / 自由窗口场景）。
+     * 只在收到"疑似离开"的窗口事件时按需查询一次，事件驱动、无轮询、无定时器。
+     * 拿不到窗口列表（ROM 限制 / 安全窗口）时返回 false，退回原有的即时隐藏逻辑，
+     * 保证真实切出一定能隐藏。
+     */
+    private fun targetWindowStillOnScreen(): Boolean {
+        return try {
+            val wins = windows ?: return false
+            wins.any { w ->
+                if (w.type != android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION) return@any false
+                val root = try { w.root } catch (e: Exception) { null }
+                val p = root?.packageName?.toString() ?: return@any false
+                cachedTargets.contains(p)
+            }
+        } catch (e: Exception) {
+            false
+        }
     }
 
     override fun onInterrupt() {}
@@ -406,5 +441,7 @@ class MaskAccessibilityService : AccessibilityService() {
         // 三星 OneUI 实测补发在离开后 1~2 秒之间，800ms 不够，遮罩会重新出现在设置页。
         // 纯时间戳比较，无定时器、无轮询、零耗电。
         private const val LEAVE_SUPPRESS_MS = 2000L
+        // 窗口列表查询的最小间隔：限制 getWindows() 频率，无轮询、无定时器
+        private const val WINDOW_CHECK_THROTTLE_MS = 800L
     }
 }

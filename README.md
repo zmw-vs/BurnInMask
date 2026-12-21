@@ -1,7 +1,7 @@
 # BurnInMask · 烧屏遮罩
 
 > 按「应用 × 屏幕方向」独立记忆的可调节遮挡条：只在目标 App 前台出现，退出立即消失。
-> 零第三方依赖、默认无需 root（可选 Root 模式）、无需悬浮窗权限、无轮询无定时器，release APK 约 50 KB。
+> 零第三方依赖、默认无需 root（可选 Root 模式）、无需悬浮窗权限、无轮询无定时器，release APK 约 51 KB。
 
 OLED 屏幕上长期固定显示的区域（状态栏、导航栏、短视频的按钮栏、直播挂件、游戏 HUD 等）最容易留下残影。本工具用一条或多条可自由拖动、缩放、调色、调透明度的深色矩形盖住这些区域，降低该区域的发光负载；同时**只在你指定的应用里出现**，不会污染桌面和其他应用。
 
@@ -17,8 +17,9 @@ OLED 屏幕上长期固定显示的区域（状态栏、导航栏、短视频的
 - **可视化编辑**：拖动遮挡条主体移动，拖四角手柄缩放；4 种颜色预设 + 0~255 不透明度；可增删多条遮挡条。
 - **无需 root / 悬浮窗权限**：基于 `AccessibilityService` + `TYPE_ACCESSIBILITY_OVERLAY`，只申请无障碍服务开关。
 - **普通 / Root 双模式可选**：普通模式完全免 root，强停后引导去设置里重开；Root 模式在打开 App 时用 `su` 自动重连无障碍服务，无需手动进设置。
-- **极致省电**：无 Handler 定时器、无轮询、无视图树抓取，配置内存缓存，非目标应用时彻底移除 overlay 窗口（零合成层）。
-- **极小体积**：Kotlin + 原生 View，无 AndroidX、无 kotlin-stdlib 显式依赖、无第三方库；R8 代码压缩 + 资源压缩后 release APK 约 50 KB。
+- **分屏 / 多窗口兼容**：分屏、自由窗口下另一半应用或浮窗的窗口事件不会让遮罩消失；以「目标 App 窗口是否仍在屏幕上」判定是否离开，而非靠类名猜。
+- **极致省电**：无 Handler 定时器、无轮询；只在疑似离开时按需查询一次窗口列表并做时间戳节流，配置内存缓存，非目标应用时彻底移除 overlay 窗口（零合成层）。
+- **极小体积**：Kotlin + 原生 View，无 AndroidX、无 kotlin-stdlib 显式依赖、无第三方库；R8 代码压缩 + 资源压缩后 release APK 约 51 KB。
 
 ---
 
@@ -29,9 +30,10 @@ OLED 屏幕上长期固定显示的区域（状态栏、导航栏、短视频的
         │
         ▼
 MaskAccessibilityService  ── 内存缓存 targets / enabled / editing
-        │  过滤自身包名与系统临时窗口（Dialog / PopupWindow / Toast / android.view.* / android.widget.*）
-        ├── 目标 App 前台 → 按 (包名, 方向) 读取布局 → WindowManager.addView(TYPE_ACCESSIBILITY_OVERLAY)
-        └── 离开目标 App → 立即 removeView，并保存当前布局到对应槽位
+        │  过滤自身包名；高频系统临时层事件节流（字符串判断）
+        ├── 目标 App 窗口事件 → 按 (包名, 方向) 读取布局 → WindowManager.addView(TYPE_ACCESSIBILITY_OVERLAY)
+        ├── 非目标窗口事件但目标窗口仍在屏幕上（分屏 / 浮窗 / 音量面板）→ 忽略，保持遮罩
+        └── 目标窗口已不在屏幕上 → 立即 removeView，并保存当前布局到对应槽位
                               ▲
                               │ SharedPreferences
         MainActivity / AppListActivity ── 编辑配置、拖动缩放实时写入槽位
@@ -41,7 +43,8 @@ MaskAccessibilityService  ── 内存缓存 targets / enabled / editing
 
 | 机制 | 实现 |
 | --- | --- |
-| 前台判定 | 只监听 `typeWindowStateChanged`，`canRetrieveWindowContent=false`，`notificationTimeout=300` |
+| 前台判定 | 只监听 `typeWindowStateChanged`，`notificationTimeout=300`；非目标窗口事件用 `getWindows()` 确认目标窗口是否仍在屏幕上 |
+| 多窗口 / 分屏 | `canRetrieveWindowContent=true` + `FLAG_RETRIEVE_INTERACTIVE_WINDOWS`（服务连接时动态设置）；仅在疑似离开时按需查询，高频系统层事件用 `lastWindowCheck` 节流 800ms，不订阅 `typeWindowsChanged` |
 | 覆盖层类型 | `TYPE_ACCESSIBILITY_OVERLAY` + `FLAG_NOT_TOUCHABLE`（编辑态去掉该标志以便拖动） |
 | 方向判定 | `WindowManager` 读取实际显示宽高（`Prefs.orientation()`），配合 `onConfigurationChanged` 系统回调，不轮询 |
 | 布局持久化 | `layout_<pkg>_port` / `layout_<pkg>_land`，格式 `id,x,y,w,h,color|...` |
@@ -145,7 +148,7 @@ adb install -r app/build/outputs/apk/release/app-release.apk
 
 - 不使用 `Handler` / 定时器 / 轮询：三星等机型后台冻结会让延迟回调失效，且定时器本身产生唤醒；收到真实离开事件即时隐藏，既正确又省电。
 - 方向检测靠系统 `onConfigurationChanged` 回调 + `WindowManager` 实时读取，无额外唤醒。
-- `canRetrieveWindowContent=false`：不抓取视图树，只收窗口状态事件。
+- 窗口列表按需查询：`getWindows()` 只在「疑似离开」时调用，`lastWindowCheck` 时间戳节流 800ms；高频系统临时层事件先用纯字符串判断短路，不订阅 `typeWindowsChanged`、不常驻抓取视图树。
 - `targets` / `enabled` / `editing` 缓存在内存，事件回调不读磁盘。
 - 结构（编辑态 / 颜色 / 条数）变化才重建 View，几何变化只走 `updateViewLayout`。
 - 隐藏时 `removeView` 彻底释放窗口，而非 `GONE` 留空壳；非目标应用时零 overlay 窗口、零合成层开销。
@@ -186,6 +189,7 @@ BurnInMask/
 | 退出应用后遮罩不消失 | 后台冻结导致 `Handler.postDelayed` 延迟回调失效 | 已改为收到真实离开事件即时隐藏 |
 | 按 Home 后遮罩又被加回 | 目标 App 延迟补发一帧窗口事件 | 用 `leaveSuppressUntil` 时间戳抑制 2000ms，不使用定时器 |
 | 在目标 App 内调节音量时遮罩消失 | 三星 OneUI 音量面板 `VolumeStarStandardWindow`（`com.android.systemui`，`ty=VOLUME_OVERLAY`）会主动派发 `TYPE_WINDOW_STATE_CHANGED`，包名不在监控列表且类名未命中旧过滤规则，被误判为离开；`leaveSuppressUntil` 又抑制后续目标事件，遮罩一去不回 | `isTransientWindow()` 同时按系统 UI 包名与通用控件/面板类名过滤，音量面板、通知栏、输入法等临时层一律忽略；退出抑制延长到 2000ms，覆盖三星切系统设置后 1~2 秒的延迟补发 |
+| 分屏 / 多窗口（含浮窗）后遮罩消失 | 另一半应用获得焦点时系统派发 `TYPE_WINDOW_STATE_CHANGED`，旧逻辑把任何非目标窗口事件都当作离开，目标 App 其实仍在屏幕上 | 用 `getWindows()` 查当前屏幕上的交互窗口，只要目标 App 窗口仍在就忽略伴随事件；窗口列表按需查询并节流 800ms，无轮询、无定时器。真机验证：抖音 + 微信分屏/浮窗，点微信里的页面（`com.tencent.mm.plugin.ting.TingFlutterActivity`）遮罩保持 |
 | 横屏调完，竖屏布局被覆盖 | 用方向缓存作为写入依据 | 写入方向一律实时计算，槽位按 `port`/`land` 分开 |
 | 折叠屏方向判断不准 | `configuration.orientation` 与实际显示不一致 | 改用 `WindowManager` 实际宽高判断 |
 | 完全退出（强制停止 / 划掉最近任务）后重进，配置还在但遮罩不显示 | 系统会停止无障碍服务，设置里的开关记录却可能残留，App 误报「已开启」而服务实际未绑定，收不到窗口事件 | 普通模式：三态检测服务真实运行状态并弹窗引导，到系统设置把「烧屏遮罩」关闭再重新打开，配置不会丢；Root 模式：打开 App 自动重连，无需手动；临时重连可用 `adb shell settings put secure enabled_accessibility_services com.example.burninmask/com.example.burninmask.MaskAccessibilityService` |
@@ -199,6 +203,7 @@ BurnInMask/
 - 依赖无障碍服务：普通模式下被系统回收、强制停止或重启后，需重新开启一次服务；Root 模式打开一次 App 即可自动重连，但仍无法在 App 完全不启动时自恢复（不做常驻守护，避免耗电）。
 - 使用 `QUERY_ALL_PACKAGES` 才能列出全部已安装应用；若上架应用商店需说明用途。
 - 遮挡条是纯视觉覆盖，不改变屏幕亮度、不干预应用绘制；编辑态之外不拦截触摸。
+- 遮挡条使用**全屏绝对坐标**：分屏 / 自由窗口下虽不会消失，但仍按整块屏幕坐标绘制，可能延伸覆盖到另一半应用区域。若需要按半屏 bounds 裁剪，需另行改造布局存储与绘制。
 - 仅在普通应用界面生效，锁屏、系统 UI 不覆盖。
 - release 用 debug keystore 签名，仅自用 / 测试；正式分发请替换签名。
 - 已在三星 SM-F9680（Android 14）无线调试环境下验证。
