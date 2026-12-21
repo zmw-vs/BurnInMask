@@ -1,7 +1,7 @@
 # BurnInMask · 烧屏遮罩
 
 > 按「应用 × 屏幕方向」独立记忆的可调节遮挡条：只在目标 App 前台出现，退出立即消失。
-> 零第三方依赖、无需 root、无需悬浮窗权限、无轮询无定时器，release APK 约 46 KB。
+> 零第三方依赖、默认无需 root（可选 Root 模式）、无需悬浮窗权限、无轮询无定时器，release APK 约 50 KB。
 
 OLED 屏幕上长期固定显示的区域（状态栏、导航栏、短视频的按钮栏、直播挂件、游戏 HUD 等）最容易留下残影。本工具用一条或多条可自由拖动、缩放、调色、调透明度的深色矩形盖住这些区域，降低该区域的发光负载；同时**只在你指定的应用里出现**，不会污染桌面和其他应用。
 
@@ -16,8 +16,9 @@ OLED 屏幕上长期固定显示的区域（状态栏、导航栏、短视频的
 - **横屏 / 竖屏独立记忆**：布局按 `layout_<包名>_<port|land>` 分别持久化，实时检测方向并自动加载对应一套；折叠屏、自动旋转下也不会互相串。
 - **可视化编辑**：拖动遮挡条主体移动，拖四角手柄缩放；4 种颜色预设 + 0~255 不透明度；可增删多条遮挡条。
 - **无需 root / 悬浮窗权限**：基于 `AccessibilityService` + `TYPE_ACCESSIBILITY_OVERLAY`，只申请无障碍服务开关。
+- **普通 / Root 双模式可选**：普通模式完全免 root，强停后引导去设置里重开；Root 模式在打开 App 时用 `su` 自动重连无障碍服务，无需手动进设置。
 - **极致省电**：无 Handler 定时器、无轮询、无视图树抓取，配置内存缓存，非目标应用时彻底移除 overlay 窗口（零合成层）。
-- **极小体积**：Kotlin + 原生 View，无 AndroidX、无 kotlin-stdlib 显式依赖、无第三方库；R8 代码压缩 + 资源压缩后 release APK 约 46 KB。
+- **极小体积**：Kotlin + 原生 View，无 AndroidX、无 kotlin-stdlib 显式依赖、无第三方库；R8 代码压缩 + 资源压缩后 release APK 约 50 KB。
 
 ---
 
@@ -46,6 +47,30 @@ MaskAccessibilityService  ── 内存缓存 targets / enabled / editing
 | 布局持久化 | `layout_<pkg>_port` / `layout_<pkg>_land`，格式 `id,x,y,w,h,color|...` |
 | 编辑归属 | `edit_pkg`（用户显式点选）与 `active_pkg`（运行时前台归属）分离，避免切应用时串配置 |
 | 退出抑制 | `leaveSuppressUntil` 时间戳抑制按 Home 后目标 App 延迟补发的窗口事件（800ms，非定时器） |
+| 服务恢复 | 普通模式三态检测 + 弹窗引导；Root 模式用 `su` 写回 `enabled_accessibility_services` 让系统重新绑定 |
+
+---
+
+## 运行模式
+
+主界面顶部可随时切换，**默认普通模式**，选择记在 `mode` 键里，卸载/清除数据才重置。
+
+| | 普通模式 | Root 模式 |
+| --- | --- | --- |
+| 是否需要 root | 否 | 是（需 `su` 且已授权，例如 KernelSU / Magisk） |
+| 完全退出（强制停止、划掉最近任务）后 | 需到系统设置把「烧屏遮罩」关闭再重新打开，App 会三态检测并弹窗引导 | **不用手动重开**：打开一次本 App，自动把服务写回 secure settings，系统随即重新绑定 |
+| 权限动作 | 只读 `Settings.Secure` | 打开设置页且服务未运行时，后台线程执行一次 `su -c "settings put secure ..."`，8 秒看门狗防卡死 |
+| 对其他无障碍服务 | 无影响 | 读现有整串设置，**只追加/重绑本服务**，完整保留其他已启用服务 |
+
+实现要点（`RootBridge.kt`）：
+
+- 若开关里已有本服务，先移除再写回（toggle 才能触发系统重新绑定）；没有则直接追加。
+- 命令参数只允许 `[A-Za-z0-9/._:-]`，用单引号包裹，杜绝 shell 注入。
+- **省电约束不变**：只在用户打开设置页时执行一次，无常驻守护进程、无轮询、无 `Handler` 定时器；服务重连本身由系统完成。
+- 未取得 root 授权或命令失败会给出明确 Toast，可切回普通模式手动开启。
+- 边界：系统重新绑定服务时不会补发当前前台窗口事件，所以重连后需切到目标 App（产生一次窗口事件）遮罩才出现；正常路径「打开 App → 自动重连 → 进抖音」天然满足。
+
+> 无 root 时选 Root 模式不会损坏任何东西，只是自动重连失败并提示；所有配置数据始终保留。
 
 ---
 
@@ -89,7 +114,7 @@ adb install -r app/build/outputs/apk/release/app-release.apk
 
 ### 首次使用
 
-1. 打开 App，点「开启无障碍服务」，在系统设置里打开「烧屏遮罩」。
+1. 打开 App，在「运行模式」选择普通或 Root（默认普通）；点「开启无障碍服务」，在系统设置里打开「烧屏遮罩」。Root 模式下该按钮变为「立即重连服务」，无需进系统设置。
 2. 点「选择监控的应用」，用搜索框按应用名或包名找到目标应用并勾选（可多选）。
 3. 回到主界面，在「已设置应用」栏**点选一个应用**——这就是接下来要编辑的配置（`← 当前`）。未配置过的应用会显示「全新配置」。
 4. 点「添加遮挡条」→「开始编辑」：拖动主体移动，拖四角缩放；按需选颜色预设、调不透明度。
@@ -112,6 +137,7 @@ adb install -r app/build/outputs/apk/release/app-release.apk
 | `edit_pkg` | 设置页正在编辑配置的应用 |
 | `active_pkg` | 运行时当前布局归属的应用 |
 | `editing` / `enabled` | 是否处于编辑态 / 是否启用 |
+| `mode` | 运行模式：`normal`（默认）/ `root` |
 
 ---
 
@@ -141,6 +167,7 @@ BurnInMask/
 │       │   ├── AppListActivity.kt        # 应用选择 + 搜索
 │       │   ├── MaskAccessibilityService.kt  # 事件过滤、方向切换、即时显示/隐藏
 │       │   ├── MaskView.kt              # 可拖拽 / 四角缩放的遮挡条 View
+│       │   ├── RootBridge.kt            # Root 模式：su 写回无障碍服务开关
 │       │   └── Prefs.kt                 # 布局序列化、按应用×方向存取
 │       └── res/                         # 少量原生资源（布局 / 主题 / 无障碍配置 / 图标）
 ├── build.gradle.kts
@@ -160,13 +187,15 @@ BurnInMask/
 | 按 Home 后遮罩又被加回 | 目标 App 延迟补发一帧窗口事件 | 用 `leaveSuppressUntil` 时间戳抑制 800ms，不使用定时器 |
 | 横屏调完，竖屏布局被覆盖 | 用方向缓存作为写入依据 | 写入方向一律实时计算，槽位按 `port`/`land` 分开 |
 | 折叠屏方向判断不准 | `configuration.orientation` 与实际显示不一致 | 改用 `WindowManager` 实际宽高判断 |
-| 完全退出（强制停止 / 划掉最近任务）后重进，配置还在但遮罩不显示 | 系统会停止无障碍服务，设置里的开关记录却可能残留，App 误报「已开启」而服务实际未绑定，收不到窗口事件 | App 三态检测服务真实运行状态并弹窗引导；到系统设置把「烧屏遮罩」关闭再重新打开即可，配置不会丢；临时重连可用 `adb shell settings put secure enabled_accessibility_services com.example.burninmask/com.example.burninmask.MaskAccessibilityService` |
+| 完全退出（强制停止 / 划掉最近任务）后重进，配置还在但遮罩不显示 | 系统会停止无障碍服务，设置里的开关记录却可能残留，App 误报「已开启」而服务实际未绑定，收不到窗口事件 | 普通模式：三态检测服务真实运行状态并弹窗引导，到系统设置把「烧屏遮罩」关闭再重新打开，配置不会丢；Root 模式：打开 App 自动重连，无需手动；临时重连可用 `adb shell settings put secure enabled_accessibility_services com.example.burninmask/com.example.burninmask.MaskAccessibilityService` |
+| Root 模式提示未取得授权 | `su` 不存在、KernelSU/Magisk 未授权或授权弹窗超时（8 秒看门狗） | 确认已临时 root 并允许本 App 的 su 请求；或切回普通模式手动开启 |
+| 重连成功但遮罩没立刻出现 | 系统重新绑定无障碍服务时不会补发当前前台窗口事件 | 切到目标 App 产生一次窗口事件即可，无需再重连 |
 
 ---
 
 ## 已知限制
 
-- 依赖无障碍服务：被系统回收、强制停止或重启后，需重新开启一次服务。
+- 依赖无障碍服务：普通模式下被系统回收、强制停止或重启后，需重新开启一次服务；Root 模式打开一次 App 即可自动重连，但仍无法在 App 完全不启动时自恢复（不做常驻守护，避免耗电）。
 - 使用 `QUERY_ALL_PACKAGES` 才能列出全部已安装应用；若上架应用商店需说明用途。
 - 遮挡条是纯视觉覆盖，不改变屏幕亮度、不干预应用绘制；编辑态之外不拦截触摸。
 - 仅在普通应用界面生效，锁屏、系统 UI 不覆盖。

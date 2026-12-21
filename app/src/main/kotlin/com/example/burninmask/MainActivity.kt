@@ -24,10 +24,15 @@ class MainActivity : Activity() {
     private lateinit var colorRow: LinearLayout
     private lateinit var barList: LinearLayout
     private lateinit var btnEdit: Button
+    private lateinit var btnModeNormal: Button
+    private lateinit var btnModeRoot: Button
+    private lateinit var btnOpenAccess: Button
+    private lateinit var modeHint: TextView
 
     private var baseRgb = Color.parseColor("#000000")
     private var alpha = 255
     private var warnedNotRunning = false
+    private var rootBusy = false
     private val createdAt = System.currentTimeMillis()
 
     private enum class ServiceState { ON, OFF, NOT_RUNNING }
@@ -51,6 +56,10 @@ class MainActivity : Activity() {
         colorRow = findViewById(R.id.colorRow)
         barList = findViewById(R.id.barList)
         btnEdit = findViewById(R.id.btnEdit)
+        btnModeNormal = findViewById(R.id.btnModeNormal)
+        btnModeRoot = findViewById(R.id.btnModeRoot)
+        btnOpenAccess = findViewById(R.id.btnOpenAccess)
+        modeHint = findViewById(R.id.modeHint)
 
         // 首次进入：让工作副本与编辑目标一致
         syncWorkCopy()
@@ -74,6 +83,39 @@ class MainActivity : Activity() {
         super.onResume()
         syncWorkCopy()
         refreshUI()
+        autoReconnectIfNeeded(false)
+    }
+
+    /**
+     * Root 模式：打开设置页且服务未运行时，用 su 把服务写回 secure settings，
+     * 让系统自动重新绑定，无需用户去系统设置里关一次再开。
+     * 只在此时执行一次，无常驻进程 / 无轮询 / 无定时器。
+     * @param manual 用户主动点「立即重连」时，即使服务看起来正常也执行一次并给出结果。
+     */
+    private fun autoReconnectIfNeeded(manual: Boolean) {
+        if (!Prefs.isRootMode(this) || rootBusy) return
+        if (!manual && serviceState() == ServiceState.ON) return
+        rootBusy = true
+        refreshUI()
+        Thread {
+            val ok = RootBridge.reconnect(this@MainActivity)
+            // 系统绑定服务是异步的，给一点落库时间再复查，避免误报
+            try {
+                Thread.sleep(1200)
+            } catch (_: Exception) {
+            }
+            runOnUiThread {
+                rootBusy = false
+                refreshUI()
+                if (ok && serviceState() == ServiceState.ON) {
+                    Toast.makeText(this, "已自动重连无障碍服务", Toast.LENGTH_SHORT).show()
+                } else if (ok) {
+                    Toast.makeText(this, "已写入设置，服务正在绑定，稍等片刻再验证", Toast.LENGTH_LONG).show()
+                } else {
+                    Toast.makeText(this, "未取得 root 授权或重连失败：请确认已临时 root 并允许 su，或切回普通模式手动开启", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.apply { isDaemon = true }.start()
     }
 
     /**
@@ -166,8 +208,20 @@ class MainActivity : Activity() {
     }
 
     private fun setupButtons() {
-        findViewById<Button>(R.id.btnOpenAccess).setOnClickListener {
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        btnOpenAccess.setOnClickListener {
+            if (Prefs.isRootMode(this)) autoReconnectIfNeeded(true)
+            else startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }
+        btnModeNormal.setOnClickListener {
+            Prefs.setMode(this, Prefs.MODE_NORMAL)
+            refreshUI()
+            Toast.makeText(this, "已切换普通模式", Toast.LENGTH_SHORT).show()
+        }
+        btnModeRoot.setOnClickListener {
+            Prefs.setMode(this, Prefs.MODE_ROOT)
+            refreshUI()
+            Toast.makeText(this, "已切换 Root 模式，正在自动重连服务", Toast.LENGTH_SHORT).show()
+            autoReconnectIfNeeded(false)
         }
         findViewById<Button>(R.id.btnPickApps).setOnClickListener {
             startActivity(Intent(this, AppListActivity::class.java))
@@ -222,6 +276,21 @@ class MainActivity : Activity() {
     }
 
     private fun refreshUI() {
+        // 运行模式选择：只在打开设置页时生效，不常驻后台
+        val root = Prefs.isRootMode(this)
+        val selectedBg = Color.parseColor("#FF0B57D0")
+        val normalBg = Color.parseColor("#FFF0F0F0")
+        btnModeNormal.setBackgroundColor(if (root) normalBg else selectedBg)
+        btnModeNormal.setTextColor(if (root) Color.parseColor("#FF333333") else Color.WHITE)
+        btnModeRoot.setBackgroundColor(if (root) selectedBg else normalBg)
+        btnModeRoot.setTextColor(if (root) Color.WHITE else Color.parseColor("#FF333333"))
+        modeHint.text = when {
+            root && rootBusy -> "Root 模式：正在用 su 自动重连无障碍服务…"
+            root -> "Root 模式：打开本 App 时自动重连服务，无需手动进设置；需已 root 并授予 su 权限"
+            else -> "普通模式：完全退出后需到系统设置重新开启无障碍服务（App 会弹窗引导）"
+        }
+        btnOpenAccess.text = if (root) "1. 立即重连服务（Root）" else "1. 开启无障碍服务"
+
         // 三态：设置里未开启 / 设置已开启但服务没在跑（崩溃、强停后系统残留 enabled 记录）/ 正常
         val state = serviceState()
         when (state) {
@@ -238,7 +307,10 @@ class MainActivity : Activity() {
                 statusText.setBackgroundColor(Color.parseColor("#FFF3E0"))
                 // 刚启动时系统可能还在绑定服务，给 3 秒宽限避免误报；
                 // 从设置页返回后 onResume 会再走一次，此时提示才生效。
-                if (!warnedNotRunning && System.currentTimeMillis() - createdAt > 3000) {
+                // Root 模式由自动重连结果专用提示接管，不重复弹窗
+                if (!Prefs.isRootMode(this) && !warnedNotRunning &&
+                    System.currentTimeMillis() - createdAt > 3000
+                ) {
                     warnedNotRunning = true
                     android.app.AlertDialog.Builder(this)
                         .setTitle("无障碍服务需要重新开启")

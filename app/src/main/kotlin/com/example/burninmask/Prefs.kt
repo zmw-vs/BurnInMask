@@ -20,6 +20,9 @@ object Prefs {
     const val KEY_ENABLED = "enabled"
     const val KEY_ACTIVE_PKG = "active_pkg"
     const val KEY_EDIT_PKG = "edit_pkg"          // 设置页正在编辑配置的应用（显式指定）
+    const val KEY_MODE = "mode"                  // normal=普通模式，root=Root 模式
+    const val MODE_NORMAL = "normal"
+    const val MODE_ROOT = "root"
     private const val KEY_LAYOUT_PREFIX = "layout_"
 
     private fun sp(c: Context): SharedPreferences =
@@ -146,6 +149,15 @@ object Prefs {
     fun setEditing(c: Context, value: Boolean) {
         sp(c).edit().putBoolean(KEY_EDITING, value).apply()
     }
+
+    /** 运行模式：normal=不申请 root，root=打开 App 时用 su 自动重连无障碍服务 */
+    fun getMode(c: Context): String = sp(c).getString(KEY_MODE, MODE_NORMAL) ?: MODE_NORMAL
+
+    fun setMode(c: Context, value: String) {
+        sp(c).edit().putString(KEY_MODE, if (value == MODE_ROOT) MODE_ROOT else MODE_NORMAL).apply()
+    }
+
+    fun isRootMode(c: Context): Boolean = getMode(c) == MODE_ROOT
 
     fun isEnabled(c: Context): Boolean = sp(c).getBoolean(KEY_ENABLED, true)
 
