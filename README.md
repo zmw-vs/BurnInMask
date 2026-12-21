@@ -160,7 +160,7 @@ BurnInMask/
 | 按 Home 后遮罩又被加回 | 目标 App 延迟补发一帧窗口事件 | 用 `leaveSuppressUntil` 时间戳抑制 800ms，不使用定时器 |
 | 横屏调完，竖屏布局被覆盖 | 用方向缓存作为写入依据 | 写入方向一律实时计算，槽位按 `port`/`land` 分开 |
 | 折叠屏方向判断不准 | `configuration.orientation` 与实际显示不一致 | 改用 `WindowManager` 实际宽高判断 |
-| 强制停止后服务失效 | 无障碍服务被系统断开 | 重新开启；或用 `adb shell settings put secure enabled_accessibility_services com.example.burninmask/com.example.burninmask.MaskAccessibilityService` 重连 |
+| 完全退出（强制停止 / 划掉最近任务）后重进，配置还在但遮罩不显示 | 系统会停止无障碍服务，设置里的开关记录却可能残留，App 误报「已开启」而服务实际未绑定，收不到窗口事件 | App 三态检测服务真实运行状态并弹窗引导；到系统设置把「烧屏遮罩」关闭再重新打开即可，配置不会丢；临时重连可用 `adb shell settings put secure enabled_accessibility_services com.example.burninmask/com.example.burninmask.MaskAccessibilityService` |
 
 ---
 
