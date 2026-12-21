@@ -1,0 +1,369 @@
+package com.example.burninmask
+
+import android.accessibilityservice.AccessibilityService
+import android.content.SharedPreferences
+import android.graphics.PixelFormat
+import android.util.Log
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+
+/**
+ * 无障碍服务：在目标 App 前台时显示遮挡条，退出立即隐藏。
+ * 每个 App、每个屏幕方向（port/land）独立记忆自己的遮挡条布局。
+ * 使用 TYPE_ACCESSIBILITY_OVERLAY，无需 root、无需悬浮窗权限。
+ *
+ * 横竖屏独立记忆的关键：
+ * - 方向的读取与写入一律"实时计算"（Prefs.orientation），绝不依赖缓存值。
+ *   缓存 appliedOrientation 只用于检测"方向是否变化"，变化时先存旧方向、
+ *   再载新方向。这样即使旋转发生在设置页、目标 App 窗口事件没来，
+ *   拖动写入也会落到正确的方向槽位，不会互相覆盖。
+ * - onConfigurationChanged 作为系统回调可靠感知旋转/折叠（零轮询、零耗电）。
+ *
+ * 省电设计：
+ * 1. 不使用 Handler 定时器 —— 三星后台冻结会让延迟回调失效，且定时器本身产生唤醒。
+ *    收到真实离开事件即时隐藏，既正确又省电。
+ * 2. 高频配置（targets/enabled/editing）缓存在内存，事件回调不读磁盘。
+ * 3. 方向检测用 WindowManager 实时读 + 系统配置回调，无轮询、无定时器。
+ * 4. 高频日志默认关闭，仅保留关键节点。
+ * 5. 隐藏时 removeView 彻底释放窗口，非目标 App 时零合成层。
+ */
+class MaskAccessibilityService : AccessibilityService() {
+
+    private lateinit var wm: WindowManager
+    private val views = LinkedHashMap<Int, MaskView>()
+    private var signature = ""
+    private var currentPackage: String? = null
+    private var activePackage: String? = null   // 当前布局归属的 App
+    private var visible = false
+    private var applyingLayout = false          // 抑制布局读写触发的 refresh 递归
+    private var inTarget = false                // 是否处于目标 App 前台
+    // "当前工作布局属于哪个方向"，仅用于检测方向变化以便存旧载新。
+    // 绝不作为写入依据——写入一律实时计算（见 MaskView 回调 / MainActivity）。
+    private var appliedOrientation = ""
+    // 退出后的抑制窗口：按 Home 后目标 App 会派发一个延迟的残留窗口事件，
+    // 用时间戳抑制（非定时器，进程冻结也不受影响），避免遮罩被误重新加回。
+    private var leaveSuppressUntil = 0L
+
+    // ===== 配置内存缓存：避免每次事件都读 SharedPreferences =====
+    private var cachedTargets: Set<String> = emptySet()
+    private var cachedEnabled = true
+    private var cachedEditing = false
+    private var cachedEditPkg = ""              // 设置页显式选定的编辑目标
+
+    private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (applyingLayout) return@OnSharedPreferenceChangeListener
+        // 编辑态下旋转屏幕时兜底同步方向（如设置页重建写 pref）
+        syncOrientation()
+        when (key) {
+            Prefs.KEY_TARGETS -> cachedTargets = Prefs.getTargets(this)
+            Prefs.KEY_ENABLED -> cachedEnabled = Prefs.isEnabled(this)
+            Prefs.KEY_EDITING -> cachedEditing = Prefs.isEditing(this)
+            Prefs.KEY_EDIT_PKG -> {
+                val next = Prefs.getEditPkg(this)
+                if (next != cachedEditPkg) {
+                    cachedEditPkg = next
+                    // 用户点了「已设置应用」栏：切换到该应用的配置。
+                    // 没有配置则清空工作副本 = 全新配置，绝不残留上一个应用的遮挡条。
+                    if (cachedEditing && next.isNotEmpty()) {
+                        loadLayoutFor(next, appliedOrientation, seedIfEmpty = false)
+                    }
+                    if (DEBUG_LOG) Log.d(TAG, "edit pkg -> $next")
+                }
+            }
+        }
+        refresh()
+    }
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        loadCache()
+        appliedOrientation = Prefs.orientation(this)
+        activePackage = Prefs.getActivePkg(this).ifEmpty { null }
+        // 服务启动时：编辑态优先加载显式编辑目标；否则按运行时归属加载
+        val startPkg = if (cachedEditing && cachedEditPkg.isNotEmpty()) cachedEditPkg else activePackage
+        startPkg?.let { loadLayoutFor(it, appliedOrientation, seedIfEmpty = !cachedEditing) }
+        Prefs.register(this, prefListener)
+        refresh()
+        if (DEBUG_LOG) Log.d(TAG, "service connected orient=$appliedOrientation pkg=$startPkg")
+    }
+
+    /**
+     * 系统配置变化回调：旋转屏幕 / 折叠机展开折叠时触发。
+     * 这是可靠感知方向的途径（无需轮询、无需定时器）。
+     */
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        syncOrientation()
+        refresh()
+        if (DEBUG_LOG) Log.d(TAG, "onConfigurationChanged orient=$appliedOrientation")
+    }
+
+    private fun loadCache() {
+        cachedTargets = Prefs.getTargets(this)
+        cachedEnabled = Prefs.isEnabled(this)
+        cachedEditing = Prefs.isEditing(this)
+        cachedEditPkg = Prefs.getEditPkg(this)
+    }
+
+    /**
+     * 检测方向变化并切换布局：若实时方向与已应用方向不同，加载"新方向"槽位。
+     *
+     * 不做"存旧"：因为所有拖动修改在 MaskView 回调里已按实时方向写入对应槽位，
+     * 工作副本只是当前显示，不是未保存的真相。这样旋转/折叠机上方向瞬时抖动时，
+     * 反复调用本函数也只是幂等地重载各方向已有布局，绝不互相覆盖、不产生脏数据。
+     * 返回是否发生了方向切换。
+     */
+    private fun syncOrientation(): Boolean {
+        val real = Prefs.orientation(this)
+        if (real == appliedOrientation) return false
+        appliedOrientation = real
+        activePackage?.let { loadLayoutFor(it, real) }
+        if (DEBUG_LOG) Log.d(TAG, "orientation -> $real")
+        return true
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+        val pkg = event.packageName?.toString() ?: return
+        // 忽略自身：TYPE_ACCESSIBILITY_OVERLAY 的遮罩 View 添加/更新会派发自身窗口事件
+        if (pkg == packageName) return
+        if (cachedTargets.isEmpty()) return
+
+        val cls = event.className?.toString() ?: ""
+
+        if (cachedTargets.contains(pkg)) {
+            // 抑制退出后的目标 App 残留事件（按 Home 后抖音会补发一帧）
+            if (!inTarget && System.currentTimeMillis() < leaveSuppressUntil) return
+            // 进入/切换目标 App 时先校准方向（实时读，零额外唤醒）
+            syncOrientation()
+            // 编辑态：布局归属完全由「已设置应用」栏的 edit_pkg 决定，
+            // 前台窗口事件不得抢占，否则点着抖音配置切到快手就把归属改了。
+            if (!cachedEditing) {
+                if (!inTarget || pkg != activePackage) {
+                    loadLayoutFor(pkg, appliedOrientation)
+                    if (DEBUG_LOG) Log.d(TAG, "enter target: $pkg ($appliedOrientation)")
+                }
+                inTarget = true
+            }
+            currentPackage = pkg
+            showMask()
+        } else if (!isTransientWindow(cls)) {
+            // 非目标 App 的真实窗口切换：即时隐藏（不依赖定时器，避免冻结导致失效）
+            currentPackage = pkg
+            if (inTarget && !cachedEditing) {
+                if (DEBUG_LOG) Log.d(TAG, "leave target: $pkg cls=$cls")
+                inTarget = false
+                leaveSuppressUntil = System.currentTimeMillis() + LEAVE_SUPPRESS_MS
+                activePackage?.let { saveLayoutFor(it, appliedOrientation) }
+                setVisible(false)
+            }
+        }
+        // transient 窗口（系统悬浮层/弹窗）直接忽略，不打印高频日志
+    }
+
+    /**
+     * 系统悬浮层/临时窗口不代表页面切换，忽略。
+     * 三星 sidegesturepad 等系统组件派发 className=android.widget.FrameLayout 的事件，
+     * 若当作页面切换会导致遮罩误隐藏。通用控件层（android.view./android.widget.）
+     * 一律忽略；Launcher(xxx.Launcher)、普通 Activity 是具体类名，保留为真实切换。
+     */
+    private fun isTransientWindow(cls: String): Boolean =
+        cls.contains("Dialog", true) ||
+            cls.contains("PopupWindow", true) ||
+            cls.contains("Toast", true) ||
+            cls.contains("BottomSheet", true) ||
+            cls.startsWith("android.view.") ||
+            cls.startsWith("android.widget.")
+
+    override fun onInterrupt() {}
+
+    override fun onDestroy() {
+        Prefs.unregister(this, prefListener)
+        if (::wm.isInitialized) removeAllViews()
+        super.onDestroy()
+    }
+
+    /** 把当前工作布局写入指定 App + 方向的持久化槽位 */
+    private fun saveLayoutFor(pkg: String, orient: String) {
+        applyingLayout = true
+        try {
+            Prefs.setBarsFor(this, pkg, orient, Prefs.getBars(this))
+            Prefs.setActivePkg(this, pkg)
+        } finally {
+            applyingLayout = false
+        }
+    }
+
+    /**
+     * 加载指定 App 在给定方向上的布局到工作副本。
+     * @param seedIfEmpty 该方向无配置时是否以当前工作布局为种子。
+     *   横竖屏切换时 true（同一 App 复用布局作起点）；
+     *   切换编辑目标 / 新应用时 false（清空工作副本 = 全新配置）。
+     */
+    private fun loadLayoutFor(pkg: String, orient: String, seedIfEmpty: Boolean = true) {
+        activePackage = pkg
+        applyingLayout = true
+        try {
+            var saved = Prefs.getBarsFor(this, pkg, orient)
+            if (saved.isEmpty() && seedIfEmpty) {
+                val seed = Prefs.getBars(this)
+                if (seed.isNotEmpty()) {
+                    Prefs.setBarsFor(this, pkg, orient, seed)
+                    saved = seed
+                }
+            }
+            // saved 为空时同样写入：清空工作副本，保证新应用是"完全新的配置"
+            Prefs.setBars(this, saved)
+            Prefs.setActivePkg(this, pkg)
+            if (DEBUG_LOG) Log.d(TAG, "loadLayout $pkg/$orient bars=${saved.size} seed=$seedIfEmpty")
+        } finally {
+            applyingLayout = false
+        }
+    }
+
+    private fun showMask() {
+        if ((inTarget && cachedEnabled) || cachedEditing) {
+            buildOrUpdateViews()
+            setVisible(true)
+        } else {
+            setVisible(false)
+        }
+    }
+
+    private fun refresh() {
+        if (cachedEditing) {
+            // 编辑态：布局归属由用户在「已设置应用」栏显式指定，
+            // 不再根据前台窗口猜，保证"点抖音就是抖音配置、点快手就是全新配置"。
+            if (cachedEditPkg.isNotEmpty() && cachedEditPkg != activePackage) {
+                loadLayoutFor(cachedEditPkg, appliedOrientation, seedIfEmpty = false)
+            }
+            buildOrUpdateViews()
+            setVisible(true)
+        } else {
+            if (inTarget) {
+                val cur = currentPackage
+                if (cur != null && cachedTargets.contains(cur) && cur != activePackage) {
+                    loadLayoutFor(cur, appliedOrientation)
+                }
+            }
+            showMask()
+        }
+    }
+
+    /** 结构（编辑态/颜色/条数）变化才重建 View，几何变化只更新布局参数。 */
+    private fun buildOrUpdateViews() {
+        val bars = Prefs.getBars(this)
+        val edit = cachedEditing
+        val sig = "$edit|" + bars.joinToString(";") { "${it.id}:${it.color}" }
+
+        if (sig != signature) {
+            removeAllViews()
+            signature = sig
+            for (bar in bars) {
+                val view = MaskView(this, bar, edit) { changed ->
+                    val all = Prefs.getBars(this@MaskAccessibilityService).toMutableList()
+                    val idx = all.indexOfFirst { it.id == changed.id }
+                    if (idx >= 0) {
+                        all[idx] = changed.copy()
+                        applyingLayout = true
+                        try {
+                            Prefs.setBars(this@MaskAccessibilityService, all)
+                            // 编辑态写"用户点选的配置"，运行态写"当前归属 App"
+                            val targetPkg = if (cachedEditing) cachedEditPkg else (activePackage ?: "")
+                            if (targetPkg.isNotEmpty()) {
+                                // 关键：写入方向实时计算，绝不依赖缓存——
+                                // 否则横屏拖动的坐标会被写进竖屏槽位并覆盖竖屏布局。
+                                val realOrient = Prefs.orientation(this@MaskAccessibilityService)
+                                Prefs.setBarsFor(this@MaskAccessibilityService, targetPkg, realOrient, all)
+                            }
+                        } finally {
+                            applyingLayout = false
+                        }
+                    }
+                    views[changed.id]?.let { v -> updateLayout(v, changed) }
+                }
+                try {
+                    wm.addView(view, makeParams(bar, edit))
+                    views[bar.id] = view
+                } catch (e: Exception) {
+                    if (DEBUG_LOG) Log.e(TAG, "addView failed: ${e.message}")
+                }
+            }
+        } else {
+            for (bar in bars) {
+                val view = views[bar.id] ?: continue
+                updateLayout(view, bar)
+                view.updateStyle(bar.color)
+            }
+        }
+    }
+
+    private fun makeParams(bar: MaskBar, edit: Boolean): WindowManager.LayoutParams {
+        val flags = if (edit) {
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+        } else {
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+        }
+        return WindowManager.LayoutParams(
+            bar.w,
+            bar.h,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            flags,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = bar.x
+            y = bar.y
+        }
+    }
+
+    private fun updateLayout(view: MaskView, bar: MaskBar) {
+        val lp = view.layoutParams as? WindowManager.LayoutParams ?: return
+        if (lp.width == bar.w && lp.height == bar.h && lp.x == bar.x && lp.y == bar.y) return
+        lp.width = bar.w
+        lp.height = bar.h
+        lp.x = bar.x
+        lp.y = bar.y
+        try {
+            wm.updateViewLayout(view, lp)
+        } catch (e: Exception) {
+            if (DEBUG_LOG) Log.e(TAG, "updateViewLayout failed: ${e.message}")
+        }
+    }
+
+    private fun setVisible(value: Boolean) {
+        if (visible == value) return
+        visible = value
+        if (!value) {
+            // 彻底移除窗口，而非 GONE 留空壳：非目标 App 时零 overlay 窗口、
+            // 零合成层开销。重建成本极低（几个 drawRect），换来持续省电。
+            removeAllViews()
+        }
+        if (DEBUG_LOG) Log.d(TAG, "setVisible: $value")
+    }
+
+    private fun removeAllViews() {
+        for (view in views.values) {
+            try {
+                wm.removeView(view)
+            } catch (_: Exception) {
+            }
+        }
+        views.clear()
+        signature = ""
+    }
+
+    companion object {
+        private const val TAG = "BurnInMask"
+        // 调试日志开关：日常 false 省电，排查时改 true 重编译
+        private const val DEBUG_LOG = false
+        // 退出抑制时长：覆盖按 Home 后目标 App 的残留事件（毫秒）
+        private const val LEAVE_SUPPRESS_MS = 800L
+    }
+}

@@ -1,0 +1,24 @@
+# Gradle / 构建产物
+.gradle/
+build/
+app/build/
+*/build/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# 本机环境（含 SDK 绝对路径，勿提交）
+local.properties
+
+# IDE
+.idea/
+*.iml
+.DS_Store
+
+# 签名与密钥
+*.jks
+*.keystore
+
+# 编译产物（如需把 release APK 一并入库，删除下面两行）
+*.apk
+*.ap_

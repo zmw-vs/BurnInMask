@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">烧屏遮罩</string>
+    <string name="accessibility_desc">在指定应用前台时显示可调节的遮挡条，覆盖常亮区域以降低烧屏风险。</string>
+</resources>

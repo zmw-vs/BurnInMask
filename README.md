@@ -1,0 +1,185 @@
+# BurnInMask · 烧屏遮罩
+
+> 按「应用 × 屏幕方向」独立记忆的可调节遮挡条：只在目标 App 前台出现，退出立即消失。
+> 零第三方依赖、无需 root、无需悬浮窗权限、无轮询无定时器，release APK 约 46 KB。
+
+OLED 屏幕上长期固定显示的区域（状态栏、导航栏、短视频的按钮栏、直播挂件、游戏 HUD 等）最容易留下残影。本工具用一条或多条可自由拖动、缩放、调色、调透明度的深色矩形盖住这些区域，降低该区域的发光负载；同时**只在你指定的应用里出现**，不会污染桌面和其他应用。
+
+---
+
+## 特性
+
+- **按应用生效**：先在应用列表里勾选要监控的应用（支持按应用名 / 包名搜索），遮罩只在这些应用处于前台时显示，切走立即隐藏。
+- **每个应用一套独立配置**：主界面的「已设置应用」栏会列出所有已勾选应用，标注 `✓ 已配置` / `＋ 未配置` / `← 当前`；点抖音就是抖音的配置，点快手就是快手的全新配置，互不覆盖。可单独「清空当前应用配置」。
+- **横屏 / 竖屏独立记忆**：布局按 `layout_<包名>_<port|land>` 分别持久化，实时检测方向并自动加载对应一套；折叠屏、自动旋转下也不会互相串。
+- **可视化编辑**：拖动遮挡条主体移动，拖四角手柄缩放；4 种颜色预设 + 0~255 不透明度；可增删多条遮挡条。
+- **无需 root / 悬浮窗权限**：基于 `AccessibilityService` + `TYPE_ACCESSIBILITY_OVERLAY`，只申请无障碍服务开关。
+- **极致省电**：无 Handler 定时器、无轮询、无视图树抓取，配置内存缓存，非目标应用时彻底移除 overlay 窗口（零合成层）。
+- **极小体积**：Kotlin + 原生 View，无 AndroidX、无 kotlin-stdlib 显式依赖、无第三方库；R8 代码压缩 + 资源压缩后 release APK 约 46 KB。
+
+---
+
+## 工作原理
+
+```
+系统窗口状态事件 (TYPE_WINDOW_STATE_CHANGED)
+        │
+        ▼
+MaskAccessibilityService  ── 内存缓存 targets / enabled / editing
+        │  过滤自身包名与系统临时窗口（Dialog / PopupWindow / Toast / android.view.* / android.widget.*）
+        ├── 目标 App 前台 → 按 (包名, 方向) 读取布局 → WindowManager.addView(TYPE_ACCESSIBILITY_OVERLAY)
+        └── 离开目标 App → 立即 removeView，并保存当前布局到对应槽位
+                              ▲
+                              │ SharedPreferences
+        MainActivity / AppListActivity ── 编辑配置、拖动缩放实时写入槽位
+```
+
+关键点：
+
+| 机制 | 实现 |
+| --- | --- |
+| 前台判定 | 只监听 `typeWindowStateChanged`，`canRetrieveWindowContent=false`，`notificationTimeout=300` |
+| 覆盖层类型 | `TYPE_ACCESSIBILITY_OVERLAY` + `FLAG_NOT_TOUCHABLE`（编辑态去掉该标志以便拖动） |
+| 方向判定 | `WindowManager` 读取实际显示宽高（`Prefs.orientation()`），配合 `onConfigurationChanged` 系统回调，不轮询 |
+| 布局持久化 | `layout_<pkg>_port` / `layout_<pkg>_land`，格式 `id,x,y,w,h,color|...` |
+| 编辑归属 | `edit_pkg`（用户显式点选）与 `active_pkg`（运行时前台归属）分离，避免切应用时串配置 |
+| 退出抑制 | `leaveSuppressUntil` 时间戳抑制按 Home 后目标 App 延迟补发的窗口事件（800ms，非定时器） |
+
+---
+
+## 快速开始
+
+### 环境要求
+
+- JDK 17
+- Android SDK（compileSdk 34），`local.properties` 中 `sdk.dir` 指向本机 SDK
+- Gradle 8.9（由 `gradlew` wrapper 自动下载，无需单独安装）
+- 设备 Android 7.0+（minSdk 24），已开启 USB 调试或无线调试
+
+### 构建
+
+```bash
+# Windows
+./gradlew.bat assembleRelease
+
+# macOS / Linux
+./gradlew assembleRelease
+```
+
+产物：`app/build/outputs/apk/release/app-release.apk`
+
+> release 使用 `~/.android/debug.keystore` 签名，保证可直接安装、覆盖旧版不丢数据。
+> **仅用于自用 / 测试**；若要正式分发，请换成正式签名配置。
+
+### 安装
+
+```bash
+adb install -r app/build/outputs/apk/release/app-release.apk
+```
+
+无线调试（Android 11+）：
+
+```bash
+adb pair <设备IP>:<配对端口> <配对码>
+adb connect <设备IP>:<调试端口>
+adb install -r app/build/outputs/apk/release/app-release.apk
+```
+
+### 首次使用
+
+1. 打开 App，点「开启无障碍服务」，在系统设置里打开「烧屏遮罩」。
+2. 点「选择监控的应用」，用搜索框按应用名或包名找到目标应用并勾选（可多选）。
+3. 回到主界面，在「已设置应用」栏**点选一个应用**——这就是接下来要编辑的配置（`← 当前`）。未配置过的应用会显示「全新配置」。
+4. 点「添加遮挡条」→「开始编辑」：拖动主体移动，拖四角缩放；按需选颜色预设、调不透明度。
+5. 点「完成编辑」，进入目标 App 验证效果。
+6. 横屏状态下重复第 4 步可单独调整横屏布局；两套布局互不干扰。
+
+> 编辑态下遮罩会常驻以便调整；点「完成编辑」后，遮罩只在目标应用前台显示。
+
+---
+
+## 配置存储
+
+全部存放在 `SharedPreferences`（`burninmask_prefs`）：
+
+| 键 | 含义 |
+| --- | --- |
+| `layout_<pkg>_port` / `layout_<pkg>_land` | 指定应用在竖屏 / 横屏下的遮挡条布局 |
+| `bars` | 当前工作副本（正在显示的布局） |
+| `targets` | 被监控的应用包名集合 |
+| `edit_pkg` | 设置页正在编辑配置的应用 |
+| `active_pkg` | 运行时当前布局归属的应用 |
+| `editing` / `enabled` | 是否处于编辑态 / 是否启用 |
+
+---
+
+## 省电设计
+
+- 不使用 `Handler` / 定时器 / 轮询：三星等机型后台冻结会让延迟回调失效，且定时器本身产生唤醒；收到真实离开事件即时隐藏，既正确又省电。
+- 方向检测靠系统 `onConfigurationChanged` 回调 + `WindowManager` 实时读取，无额外唤醒。
+- `canRetrieveWindowContent=false`：不抓取视图树，只收窗口状态事件。
+- `targets` / `enabled` / `editing` 缓存在内存，事件回调不读磁盘。
+- 结构（编辑态 / 颜色 / 条数）变化才重建 View，几何变化只走 `updateViewLayout`。
+- 隐藏时 `removeView` 彻底释放窗口，而非 `GONE` 留空壳；非目标应用时零 overlay 窗口、零合成层开销。
+- 纯色矩形绘制不开抗锯齿；高频日志默认关闭（`DEBUG_LOG = false`，排查时改 true 重编译）。
+
+---
+
+## 项目结构
+
+```
+BurnInMask/
+├── app/
+│   ├── build.gradle.kts                 # AGP 8.5.2 / Kotlin 1.9.24 / R8 / debug 签名 release
+│   ├── proguard-rules.pro               # 保留反射实例化的 Service/Activity 与 MaskBar
+│   └── src/main/
+│       ├── AndroidManifest.xml
+│       ├── kotlin/com/example/burninmask/
+│       │   ├── MainActivity.kt           # 配置管理 UI、已设置应用栏、编辑入口
+│       │   ├── AppListActivity.kt        # 应用选择 + 搜索
+│       │   ├── MaskAccessibilityService.kt  # 事件过滤、方向切换、即时显示/隐藏
+│       │   ├── MaskView.kt              # 可拖拽 / 四角缩放的遮挡条 View
+│       │   └── Prefs.kt                 # 布局序列化、按应用×方向存取
+│       └── res/                         # 少量原生资源（布局 / 主题 / 无障碍配置 / 图标）
+├── build.gradle.kts
+├── settings.gradle.kts
+├── gradle.properties
+└── gradle/wrapper/gradle-wrapper.properties   # Gradle 8.9
+```
+
+---
+
+## 常见问题 / 排查
+
+| 现象 | 原因 | 处理方式 |
+| --- | --- | --- |
+| 进入目标 App 约 1 秒后遮罩消失 | 自身 overlay View 与系统悬浮层（如三星 `com.samsung.android.sidegesturepad` 的 `android.widget.FrameLayout`）派发窗口事件，被误判为离开 | 忽略自身包名与通用控件类名，见 `isTransientWindow()` |
+| 退出应用后遮罩不消失 | 后台冻结导致 `Handler.postDelayed` 延迟回调失效 | 已改为收到真实离开事件即时隐藏 |
+| 按 Home 后遮罩又被加回 | 目标 App 延迟补发一帧窗口事件 | 用 `leaveSuppressUntil` 时间戳抑制 800ms，不使用定时器 |
+| 横屏调完，竖屏布局被覆盖 | 用方向缓存作为写入依据 | 写入方向一律实时计算，槽位按 `port`/`land` 分开 |
+| 折叠屏方向判断不准 | `configuration.orientation` 与实际显示不一致 | 改用 `WindowManager` 实际宽高判断 |
+| 强制停止后服务失效 | 无障碍服务被系统断开 | 重新开启；或用 `adb shell settings put secure enabled_accessibility_services com.example.burninmask/com.example.burninmask.MaskAccessibilityService` 重连 |
+
+---
+
+## 已知限制
+
+- 依赖无障碍服务：被系统回收、强制停止或重启后，需重新开启一次服务。
+- 使用 `QUERY_ALL_PACKAGES` 才能列出全部已安装应用；若上架应用商店需说明用途。
+- 遮挡条是纯视觉覆盖，不改变屏幕亮度、不干预应用绘制；编辑态之外不拦截触摸。
+- 仅在普通应用界面生效，锁屏、系统 UI 不覆盖。
+- release 用 debug keystore 签名，仅自用 / 测试；正式分发请替换签名。
+- 已在三星 SM-F9680（Android 14）无线调试环境下验证。
+
+---
+
+## 仓库
+
+- GitHub：https://github.com/zmw-vs/BurnInMask
+- Gitee：https://gitee.com/zmwhelloword/BurnInMask
+
+---
+
+## License
+
+MIT，详见 [LICENSE](LICENSE)。
