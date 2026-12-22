@@ -190,5 +190,12 @@
             android:textColor="#666666"
             android:textSize="13sp"
             android:text="使用步骤：\n① 点“开启无障碍服务”，在系统设置里找到“烧屏遮罩”并打开\n② 点“选择监控的应用”，搜索并勾选抖音、快手等\n③ 在“已设置应用”栏点某个应用，即可编辑它的专属配置\n④ 点“添加遮挡条”“开始编辑”，切到该应用拖动位置、拖四角调大小\n⑤ 点“完成编辑”保存；再点另一个应用就是全新的空配置\n\n每个应用、横屏/竖屏各自独立记忆，互不干扰。" />
+
+        <Button
+            android:id="@+id/btnAbout"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="24dp"
+            android:text="关于烧屏遮罩" />
     </LinearLayout>
 </ScrollView>

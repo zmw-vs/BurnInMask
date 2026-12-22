@@ -223,6 +223,7 @@ class MainActivity : Activity() {
             Toast.makeText(this, "已切换 Root 模式，正在自动重连服务", Toast.LENGTH_SHORT).show()
             autoReconnectIfNeeded(false)
         }
+        findViewById<Button>(R.id.btnAbout).setOnClickListener { showAbout() }
         findViewById<Button>(R.id.btnPickApps).setOnClickListener {
             startActivity(Intent(this, AppListActivity::class.java))
         }
@@ -273,6 +274,31 @@ class MainActivity : Activity() {
                 ).show()
             }
         }
+    }
+
+    /** 静态信息弹窗。版本号取安装包 versionName，构建时间取编译期写入的字符串资源。 */
+    private fun showAbout() {
+        val version = try {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.0"
+        } catch (_: Exception) {
+            "1.0"
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("关于烧屏遮罩")
+            .setMessage(
+                "版本：$version\n" +
+                    "发布包：BurnInMask-release-1.0.apk\n" +
+                    "构建时间：${getString(R.string.build_time)}\n" +
+                    "开发者：zmw\n\n" +
+                    "按「应用 × 屏幕方向」独立记忆的可调节遮挡条，只在目标应用前台显示，退出立即消失。\n" +
+                    "零第三方依赖、无需 root、无需悬浮窗权限；无 Handler 定时器、无轮询、无常驻唤醒。\n\n" +
+                    "基于三星 Trifold（SM-F9680）开发，其他机型自测。\n\n" +
+                    "GitHub：https://github.com/zmw-vs/BurnInMask\n" +
+                    "Gitee：https://gitee.com/zmwhelloword/BurnInMask"
+            )
+            .setPositiveButton("知道了", null)
+            .show()
     }
 
     private fun refreshUI() {

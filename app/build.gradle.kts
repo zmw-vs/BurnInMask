@@ -1,3 +1,7 @@
+import java.time.ZoneId
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -13,6 +17,10 @@ android {
         targetSdk = 34
         versionCode = 1
         versionName = "1.0"
+        // 编译期写入构建时间，运行时只读字符串资源，不产生任何额外开销
+        val stamp = ZonedDateTime.now(ZoneId.of("Asia/Shanghai"))
+            .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
+        resValue("string", "build_time", "$stamp (UTC+8)")
     }
 
     // 用 debug 密钥给 release 签名，保证可直接安装、覆盖旧版不丢数据
