@@ -29,8 +29,10 @@ import android.view.accessibility.AccessibilityEvent
  * 3. 方向检测用 WindowManager 实时读 + 系统配置回调，无轮询、无定时器。
  * 4. 高频日志默认关闭，仅保留关键节点。
  * 5. 隐藏时 removeView 彻底释放窗口，非目标 App 时零合成层。
- * 6. 窗口列表只在"疑似离开"时按需查询 getWindows()，高频系统层事件用时间戳节流
- *    （800ms），不订阅 typeWindowsChanged，无常驻唤醒。
+ * 6. 窗口列表只在"疑似离开"时按需查询一次 getWindows()，单次遍历得出全部信号；
+ *    高频系统层事件用时间戳节流（800ms），不订阅 typeWindowsChanged，无常驻唤醒。
+ *    系统面板（控制中心/通知栏/音量）覆盖时 OneUI 会把应用窗口移出交互窗口列表，
+ *    此时按"没有其它应用窗口出现"判定为覆盖而非切出，不额外增加任何查询。
  */
 class MaskAccessibilityService : AccessibilityService() {
 
@@ -149,6 +151,7 @@ class MaskAccessibilityService : AccessibilityService() {
         if (cachedTargets.isEmpty()) return
 
         val cls = event.className?.toString() ?: ""
+        if (DEBUG_LOG) Log.d(TAG, "evt pkg=$pkg cls=$cls inTarget=$inTarget")
 
         if (cachedTargets.contains(pkg)) {
             // 抑制退出后的目标 App 残留事件（按 Home 后抖音会补发一帧）
@@ -171,14 +174,20 @@ class MaskAccessibilityService : AccessibilityService() {
             // 系统临时层都不代表离开；只有"目标 App 窗口已不在屏幕上"才算真实切出。
             if (inTarget && !cachedEditing) {
                 val now = System.currentTimeMillis()
+                val transient = isTransientWindow(pkg, cls)
                 // 高频系统层事件节流，避免每个事件都查询窗口列表（省电）
-                if (isTransientWindow(pkg, cls) && now - lastWindowCheck < WINDOW_CHECK_THROTTLE_MS) {
+                if (transient && now - lastWindowCheck < WINDOW_CHECK_THROTTLE_MS) {
                     if (DEBUG_LOG) Log.d(TAG, "ignore transient: $pkg cls=$cls")
                     return
                 }
                 lastWindowCheck = now
-                if (targetWindowStillOnScreen()) {
-                    if (DEBUG_LOG) Log.d(TAG, "ignore companion: $pkg cls=$cls")
+                // 一次 Binder 查询 + 一次内存遍历，得出全部信号，不增加任何唤醒。
+                val flags = scanWindows()
+                // 控制中心/通知栏完全展开时 OneUI 会把应用窗口从交互窗口列表移除，
+                // 此时列表里只剩系统层窗口。没有新应用窗口出现就不算切出。
+                val overlayOnly = transient && (flags and WIN_LIST_OK) != 0 && (flags and WIN_OTHER) == 0
+                if ((flags and WIN_TARGET) != 0 || overlayOnly) {
+                    if (DEBUG_LOG) Log.d(TAG, "ignore companion: $pkg cls=$cls overlayOnly=$overlayOnly")
                     return
                 }
                 if (DEBUG_LOG) Log.d(TAG, "leave target: $pkg cls=$cls")
@@ -193,8 +202,8 @@ class MaskAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * 识别高频系统临时层，仅用于节流 getWindows() 查询（不再单独决定是否隐藏）。
-     * 是否真的离开由 targetWindowStillOnScreen() 按"目标窗口是否还在屏幕上"判定。
+     * 识别高频系统临时层，用于节流 getWindows() 以及判定"系统面板覆盖"。
+     * 是否真的离开由 scanWindows() 的窗口信号位判定。
      *
      * 判据（纯字符串，无 Binder 调用、无轮询、无定时器）：
      * 1. 系统 UI 层包名：SystemUI、框架 android、系统服务进程。
@@ -229,27 +238,38 @@ class MaskAccessibilityService : AccessibilityService() {
             cls.contains("InputMethod", true) ||
             cls.contains("StatusBar", true) ||
             cls.contains("NotificationPanel", true) ||
+            cls.contains("NotificationShade", true) ||
+            cls.contains("QuickSettings", true) ||
+            cls.contains("QSPanel", true) ||
+            cls.contains("VolumeStar", true) ||
             cls.contains("Keyguard", true)
     }
 
     /**
-     * 当前屏幕上是否仍有目标 App 的窗口（分屏 / 多窗口 / 自由窗口场景）。
-     * 只在收到"疑似离开"的窗口事件时按需查询一次，事件驱动、无轮询、无定时器。
-     * 拿不到窗口列表（ROM 限制 / 安全窗口）时返回 false，退回原有的即时隐藏逻辑，
+     * 一次 Binder 查询 + 一次内存遍历，得出窗口信号位。
+     * 只在"疑似离开"时按需查询，事件驱动、无轮询、无定时器、无额外对象分配。
+     * 拿不到列表（ROM 限制 / 安全窗口）时 WIN_LIST_OK 不置位，退回即时隐藏，
      * 保证真实切出一定能隐藏。
      */
-    private fun targetWindowStillOnScreen(): Boolean {
-        return try {
-            val wins = windows ?: return false
-            wins.any { w ->
-                if (w.type != android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION) return@any false
-                val root = try { w.root } catch (e: Exception) { null }
-                val p = root?.packageName?.toString() ?: return@any false
-                cachedTargets.contains(p)
-            }
-        } catch (e: Exception) {
-            false
+    private fun scanWindows(): Int {
+        val wins = try { windows } catch (e: Exception) { null } ?: return 0
+        if (DEBUG_LOG) {
+            Log.d(TAG, "windows=${wins.size} " + wins.joinToString("|") { w ->
+                val p = try { w.root?.packageName?.toString() } catch (e: Exception) { null }
+                "t${w.type}:$p"
+            })
         }
+        if (wins.isEmpty()) return 0
+        var flags = WIN_LIST_OK
+        for (w in wins) {
+            // 只认 TYPE_APPLICATION 窗口，root 可能取不到（安全窗口 / 窗口正在销毁）
+            if (w.type != android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION) continue
+            val p = try { w.root?.packageName?.toString() } catch (e: Exception) { null } ?: continue
+            if (p == packageName) continue
+            if (cachedTargets.contains(p)) flags = flags or WIN_TARGET
+            else if (!isTransientWindow(p, "")) flags = flags or WIN_OTHER
+        }
+        return flags
     }
 
     override fun onInterrupt() {}
@@ -443,5 +463,9 @@ class MaskAccessibilityService : AccessibilityService() {
         private const val LEAVE_SUPPRESS_MS = 2000L
         // 窗口列表查询的最小间隔：限制 getWindows() 频率，无轮询、无定时器
         private const val WINDOW_CHECK_THROTTLE_MS = 800L
+        // scanWindows() 的信号位：拿到非空列表 / 有目标 App 窗口 / 有其它应用窗口
+        private const val WIN_LIST_OK = 1
+        private const val WIN_TARGET = 2
+        private const val WIN_OTHER = 4
     }
 }
