@@ -12,21 +12,21 @@ import android.view.accessibility.AccessibilityEvent
 
 /**
  * 无障碍服务：在目标 App 前台时显示遮挡条，退出立即隐藏。
- * 每个 App、每个屏幕方向（port/land）独立记忆自己的遮挡条布局。
+ * 每个 App、每个「内外屏 × 横竖屏」槽位独立记忆自己的遮挡条布局。
  * 使用 TYPE_ACCESSIBILITY_OVERLAY，无需 root、无需悬浮窗权限。
  *
- * 横竖屏独立记忆的关键：
- * - 方向的读取与写入一律"实时计算"（Prefs.orientation），绝不依赖缓存值。
- *   缓存 appliedOrientation 只用于检测"方向是否变化"，变化时先存旧方向、
- *   再载新方向。这样即使旋转发生在设置页、目标 App 窗口事件没来，
- *   拖动写入也会落到正确的方向槽位，不会互相覆盖。
- * - onConfigurationChanged 作为系统回调可靠感知旋转/折叠（零轮询、零耗电）。
+ * 四槽位独立记忆的关键：
+ * - 槽位的读取与写入一律"实时计算"（Prefs.screenInfo），绝不依赖缓存值。
+ *   缓存 appliedSlot 只用于检测"屏幕是否变化"，变化时载新槽位。
+ *   即使折叠或旋转发生在设置页、目标 App 窗口事件没来，
+ *   拖动写入也会落到正确的槽位，不会互相覆盖。
+ * - onConfigurationChanged 作为系统回调可靠感知折叠/旋转（零轮询、零耗电）。
  *
  * 省电设计：
  * 1. 不使用 Handler 定时器 —— 三星后台冻结会让延迟回调失效，且定时器本身产生唤醒。
  *    收到真实离开事件即时隐藏，既正确又省电。
  * 2. 高频配置（targets/enabled/editing）缓存在内存，事件回调不读磁盘。
- * 3. 方向检测用 WindowManager 实时读 + 系统配置回调，无轮询、无定时器。
+ * 3. 内外屏与方向在同一次 WindowManager 读取中得出 + 系统配置回调，无轮询、无定时器。
  * 4. 高频日志默认关闭，仅保留关键节点。
  * 5. 隐藏时 removeView 彻底释放窗口，非目标 App 时零合成层。
  * 6. 窗口列表只在"疑似离开"时按需查询一次 getWindows()，单次遍历得出全部信号；
@@ -44,9 +44,9 @@ class MaskAccessibilityService : AccessibilityService() {
     private var visible = false
     private var applyingLayout = false          // 抑制布局读写触发的 refresh 递归
     private var inTarget = false                // 是否处于目标 App 前台
-    // "当前工作布局属于哪个方向"，仅用于检测方向变化以便存旧载新。
+    // "当前工作布局属于哪个槽位"，仅用于检测内外屏/方向变化以便载新槽位。
     // 绝不作为写入依据——写入一律实时计算（见 MaskView 回调 / MainActivity）。
-    private var appliedOrientation = ""
+    private var appliedSlot = ""
     // 退出后的抑制窗口：按 Home 后目标 App 会派发一个延迟的残留窗口事件，
     // 用时间戳抑制（非定时器，进程冻结也不受影响），避免遮罩被误重新加回。
     private var leaveSuppressUntil = 0L
@@ -61,8 +61,8 @@ class MaskAccessibilityService : AccessibilityService() {
 
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (applyingLayout) return@OnSharedPreferenceChangeListener
-        // 编辑态下旋转屏幕时兜底同步方向（如设置页重建写 pref）
-        syncOrientation()
+        // 编辑态下折叠/旋转时兜底同步槽位（如设置页重建写 pref）
+        syncLayoutSlot()
         when (key) {
             Prefs.KEY_TARGETS -> cachedTargets = Prefs.getTargets(this)
             Prefs.KEY_ENABLED -> cachedEnabled = Prefs.isEnabled(this)
@@ -74,7 +74,7 @@ class MaskAccessibilityService : AccessibilityService() {
                     // 用户点了「已设置应用」栏：切换到该应用的配置。
                     // 没有配置则清空工作副本 = 全新配置，绝不残留上一个应用的遮挡条。
                     if (cachedEditing && next.isNotEmpty()) {
-                        loadLayoutFor(next, appliedOrientation, seedIfEmpty = false)
+                        loadLayoutFor(next, appliedSlot, seedIfEmpty = false)
                     }
                     if (DEBUG_LOG) Log.d(TAG, "edit pkg -> $next")
                 }
@@ -91,31 +91,32 @@ class MaskAccessibilityService : AccessibilityService() {
             flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
         }
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        Prefs.migrateIfNeeded(this)
         loadCache()
-        appliedOrientation = Prefs.orientation(this)
+        appliedSlot = Prefs.screenInfo(this).slot
         activePackage = Prefs.getActivePkg(this).ifEmpty { null }
         // 服务启动时：编辑态优先加载显式编辑目标；否则按运行时归属加载
         val startPkg = if (cachedEditing) cachedEditPkg else activePackage
         // 服务重启时只在该应用确实存过布局时预加载：
-        // 绝不因"该方向无配置"清空工作副本，也绝不把当前工作副本当种子写进新方向槽位
-        // （否则会把上一次的布局污染到另一个方向 / 另一个应用）。
-        if (startPkg != null && Prefs.hasConfig(this, startPkg, appliedOrientation)) {
-            loadLayoutFor(startPkg, appliedOrientation)
+        // 绝不因"该槽位无配置"清空工作副本，也绝不把当前工作副本当种子写进新槽位
+        // （否则会把上一次的布局污染到另一个屏幕 / 方向 / 应用）。
+        if (startPkg != null && Prefs.hasConfig(this, startPkg, appliedSlot)) {
+            loadLayoutFor(startPkg, appliedSlot)
         }
         Prefs.register(this, prefListener)
         refresh()
-        if (DEBUG_LOG) Log.d(TAG, "service connected orient=$appliedOrientation pkg=$startPkg")
+        if (DEBUG_LOG) Log.d(TAG, "service connected slot=$appliedSlot pkg=$startPkg")
     }
 
     /**
-     * 系统配置变化回调：旋转屏幕 / 折叠机展开折叠时触发。
-     * 这是可靠感知方向的途径（无需轮询、无需定时器）。
+     * 系统配置变化回调：折叠/展开 / 旋转屏幕时触发。
+     * 这是可靠感知槽位变化的途径（无需轮询、无需定时器）。
      */
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
-        syncOrientation()
+        syncLayoutSlot()
         refresh()
-        if (DEBUG_LOG) Log.d(TAG, "onConfigurationChanged orient=$appliedOrientation")
+        if (DEBUG_LOG) Log.d(TAG, "onConfigurationChanged slot=$appliedSlot")
     }
 
     private fun loadCache() {
@@ -127,19 +128,21 @@ class MaskAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * 检测方向变化并切换布局：若实时方向与已应用方向不同，加载"新方向"槽位。
-     *
-     * 不做"存旧"：因为所有拖动修改在 MaskView 回调里已按实时方向写入对应槽位，
-     * 工作副本只是当前显示，不是未保存的真相。这样旋转/折叠机上方向瞬时抖动时，
-     * 反复调用本函数也只是幂等地重载各方向已有布局，绝不互相覆盖、不产生脏数据。
-     * 返回是否发生了方向切换。
+     * 检测内外屏/方向变化并切换槽位。
+     * 所有拖动修改在 MaskView 回调里已按实时槽位写入，工作副本只是当前显示，
+     * 因此反复调用本函数只是幂等重载已有布局，绝不互相覆盖、不产生脏数据。
+     * 跨内外屏且新槽位无配置时，按屏幕比例缩放旧布局作一次性种子，避免折叠后整体错位。
      */
-    private fun syncOrientation(): Boolean {
-        val real = Prefs.orientation(this)
-        if (real == appliedOrientation) return false
-        appliedOrientation = real
-        activePackage?.let { loadLayoutFor(it, real) }
-        if (DEBUG_LOG) Log.d(TAG, "orientation -> $real")
+    private fun syncLayoutSlot(): Boolean {
+        val info = Prefs.screenInfo(this)
+        val real = info.slot
+        if (real == appliedSlot) return false
+        val prevSlot = appliedSlot
+        appliedSlot = real
+        val crossScreen = prevSlot.isNotEmpty() &&
+            prevSlot.substringBefore('_') != real.substringBefore('_')
+        activePackage?.let { loadLayoutFor(it, real, crossScreen = crossScreen) }
+        if (DEBUG_LOG) Log.d(TAG, "slot -> $real (${info.w}x${info.h}) cross=$crossScreen")
         return true
     }
 
@@ -157,13 +160,13 @@ class MaskAccessibilityService : AccessibilityService() {
             // 抑制退出后的目标 App 残留事件（按 Home 后抖音会补发一帧）
             if (!inTarget && System.currentTimeMillis() < leaveSuppressUntil) return
             // 进入/切换目标 App 时先校准方向（实时读，零额外唤醒）
-            syncOrientation()
+            syncLayoutSlot()
             // 编辑态：布局归属完全由「已设置应用」栏的 edit_pkg 决定，
             // 前台窗口事件不得抢占，否则点着抖音配置切到快手就把归属改了。
             if (!cachedEditing) {
                 if (!inTarget || pkg != activePackage) {
-                    loadLayoutFor(pkg, appliedOrientation)
-                    if (DEBUG_LOG) Log.d(TAG, "enter target: $pkg ($appliedOrientation)")
+                    loadLayoutFor(pkg, appliedSlot)
+                    if (DEBUG_LOG) Log.d(TAG, "enter target: $pkg ($appliedSlot)")
                 }
                 inTarget = true
             }
@@ -193,7 +196,7 @@ class MaskAccessibilityService : AccessibilityService() {
                 if (DEBUG_LOG) Log.d(TAG, "leave target: $pkg cls=$cls")
                 inTarget = false
                 leaveSuppressUntil = now + LEAVE_SUPPRESS_MS
-                activePackage?.let { saveLayoutFor(it, appliedOrientation) }
+                activePackage?.let { saveLayoutFor(it, appliedSlot) }
                 setVisible(false)
             }
             // 忽略的伴随窗口不更新 currentPackage、不改 inTarget、不动遮罩
@@ -280,11 +283,11 @@ class MaskAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    /** 把当前工作布局写入指定 App + 方向的持久化槽位 */
-    private fun saveLayoutFor(pkg: String, orient: String) {
+    /** 把当前工作布局写入指定 App + 槽位的持久化存储 */
+    private fun saveLayoutFor(pkg: String, slot: String) {
         applyingLayout = true
         try {
-            Prefs.setBarsFor(this, pkg, orient, Prefs.getBars(this))
+            Prefs.setBarsFor(this, pkg, slot, Prefs.getBars(this))
             Prefs.setActivePkg(this, pkg)
         } finally {
             applyingLayout = false
@@ -292,27 +295,35 @@ class MaskAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * 加载指定 App 在给定方向上的布局到工作副本。
-     * @param seedIfEmpty 该方向无配置时是否以当前工作布局为种子。
-     *   横竖屏切换时 true（同一 App 复用布局作起点）；
-     *   切换编辑目标 / 新应用时 false（清空工作副本 = 全新配置）。
+     * 加载指定 App 在给定槽位上的布局到工作副本。
+     * @param seedIfEmpty 该槽位无配置时是否生成种子。
+     *   同屏旋转 / 进入目标时 true；切换编辑目标 / 新应用时 false（全新配置）。
+     * @param crossScreen 是否刚跨内外屏。此时从另一块屏同方向的持久配置按比例缩放，
+     *   绝不直接套用另一块屏的绝对坐标。
      */
-    private fun loadLayoutFor(pkg: String, orient: String, seedIfEmpty: Boolean = true) {
+    private fun loadLayoutFor(
+        pkg: String,
+        slot: String,
+        seedIfEmpty: Boolean = true,
+        crossScreen: Boolean = false
+    ) {
         activePackage = pkg
         applyingLayout = true
         try {
-            var saved = Prefs.getBarsFor(this, pkg, orient)
-            if (saved.isEmpty() && seedIfEmpty) {
-                val seed = Prefs.getBars(this)
+            val info = Prefs.screenInfo(this)
+            Prefs.recordScreenSize(this, slot, info)
+            var saved = Prefs.getBarsFor(this, pkg, slot)
+            if (saved.isEmpty() && seedIfEmpty && !Prefs.hasSlotKey(this, pkg, slot)) {
+                val seed = if (crossScreen) Prefs.seedFromOtherScreen(this, pkg, slot, info) else Prefs.getBars(this)
                 if (seed.isNotEmpty()) {
-                    Prefs.setBarsFor(this, pkg, orient, seed)
+                    Prefs.setBarsFor(this, pkg, slot, seed)
                     saved = seed
                 }
             }
             // saved 为空时同样写入：清空工作副本，保证新应用是"完全新的配置"
             Prefs.setBars(this, saved)
             Prefs.setActivePkg(this, pkg)
-            if (DEBUG_LOG) Log.d(TAG, "loadLayout $pkg/$orient bars=${saved.size} seed=$seedIfEmpty")
+            if (DEBUG_LOG) Log.d(TAG, "loadLayout $pkg/$slot bars=${saved.size} seed=$seedIfEmpty cross=$crossScreen")
         } finally {
             applyingLayout = false
         }
@@ -332,7 +343,7 @@ class MaskAccessibilityService : AccessibilityService() {
             // 编辑态：布局归属由用户在「已设置应用」栏显式指定，
             // 不再根据前台窗口猜，保证"点抖音就是抖音配置、点快手就是全新配置"。
             if (cachedEditPkg.isNotEmpty() && cachedEditPkg != activePackage) {
-                loadLayoutFor(cachedEditPkg, appliedOrientation, seedIfEmpty = false)
+                loadLayoutFor(cachedEditPkg, appliedSlot, seedIfEmpty = false)
             }
             buildOrUpdateViews()
             setVisible(true)
@@ -340,7 +351,7 @@ class MaskAccessibilityService : AccessibilityService() {
             if (inTarget) {
                 val cur = currentPackage
                 if (cur != null && cachedTargets.contains(cur) && cur != activePackage) {
-                    loadLayoutFor(cur, appliedOrientation)
+                    loadLayoutFor(cur, appliedSlot)
                 }
             }
             showMask()
@@ -368,10 +379,10 @@ class MaskAccessibilityService : AccessibilityService() {
                             // 编辑态写"用户点选的配置"，运行态写"当前归属 App"
                             val targetPkg = if (cachedEditing) cachedEditPkg else (activePackage ?: "")
                             if (targetPkg.isNotEmpty()) {
-                                // 关键：写入方向实时计算，绝不依赖缓存——
-                                // 否则横屏拖动的坐标会被写进竖屏槽位并覆盖竖屏布局。
-                                val realOrient = Prefs.orientation(this@MaskAccessibilityService)
-                                Prefs.setBarsFor(this@MaskAccessibilityService, targetPkg, realOrient, all)
+                                // 关键：槽位实时计算，绝不依赖缓存——
+                                // 否则外屏/横屏拖动的坐标会被写进内屏/竖屏槽位并覆盖布局。
+                                val realSlot = Prefs.slot(this@MaskAccessibilityService)
+                                Prefs.setBarsFor(this@MaskAccessibilityService, targetPkg, realSlot, all)
                             }
                         } finally {
                             applyingLayout = false

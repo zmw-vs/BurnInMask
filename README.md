@@ -1,7 +1,7 @@
 # BurnInMask · 烧屏遮罩
 
-> 按「应用 × 屏幕方向」独立记忆的可调节遮挡条：只在目标 App 前台出现，退出立即消失。
-> 零第三方依赖、默认无需 root（可选 Root 模式）、无需悬浮窗权限、无轮询无定时器，release APK 约 51 KB。
+> 按「应用 × 内屏/外屏 × 屏幕方向」独立记忆的可调节遮挡条：只在目标 App 前台出现，退出立即消失。
+> 零第三方依赖、默认无需 root（可选 Root 模式）、无需悬浮窗权限、无轮询无定时器，release APK 约 54 KB。
 
 OLED 屏幕上长期固定显示的区域（状态栏、导航栏、短视频的按钮栏、直播挂件、游戏 HUD 等）最容易留下残影。本工具用一条或多条可自由拖动、缩放、调色、调透明度的深色矩形盖住这些区域，降低该区域的发光负载；同时**只在你指定的应用里出现**，不会污染桌面和其他应用。
 
@@ -13,13 +13,14 @@ OLED 屏幕上长期固定显示的区域（状态栏、导航栏、短视频的
 
 - **按应用生效**：先在应用列表里勾选要监控的应用（支持按应用名 / 包名搜索），遮罩只在这些应用处于前台时显示，切走立即隐藏。
 - **每个应用一套独立配置**：主界面的「已设置应用」栏会列出所有已勾选应用，标注 `✓ 已配置` / `＋ 未配置` / `← 当前`；点抖音就是抖音的配置，点快手就是快手的全新配置，互不覆盖。可单独「清空当前应用配置」。
-- **横屏 / 竖屏独立记忆**：布局按 `layout_<包名>_<port|land>` 分别持久化，实时检测方向并自动加载对应一套；折叠屏、自动旋转下也不会互相串。
+- **内屏 / 外屏、横屏 / 竖屏独立记忆**：布局按 `layout_<包名>_<inner|outer>_<port|land>` 四个槽位分别持久化，实时检测当前屏幕与方向并自动加载对应一套；折叠屏合上/展开、自动旋转下都不会互相串。新屏幕首次进入且无配置时，按两屏尺寸比例从另一块屏的布局缩放出起点，再单独微调保存。
+- **关于页面**：主界面底部「关于烧屏遮罩」显示版本、发布包名、构建时间（编译期写入）与开发者。
 - **可视化编辑**：拖动遮挡条主体移动，拖四角手柄缩放；4 种颜色预设 + 0~255 不透明度；可增删多条遮挡条。
 - **无需 root / 悬浮窗权限**：基于 `AccessibilityService` + `TYPE_ACCESSIBILITY_OVERLAY`，只申请无障碍服务开关。
 - **普通 / Root 双模式可选**：普通模式完全免 root，强停后引导去设置里重开；Root 模式在打开 App 时用 `su` 自动重连无障碍服务，无需手动进设置。
 - **分屏 / 多窗口兼容**：分屏、自由窗口下另一半应用或浮窗的窗口事件不会让遮罩消失；以「目标 App 窗口是否仍在屏幕上」判定是否离开，而非靠类名猜。
 - **极致省电**：无 Handler 定时器、无轮询；只在疑似离开时按需查询一次窗口列表并做时间戳节流，配置内存缓存，非目标应用时彻底移除 overlay 窗口（零合成层）。
-- **极小体积**：Kotlin + 原生 View，无 AndroidX、无 kotlin-stdlib 显式依赖、无第三方库；R8 代码压缩 + 资源压缩后 release APK 约 51 KB。
+- **极小体积**：Kotlin + 原生 View，无 AndroidX、无 kotlin-stdlib 显式依赖、无第三方库；R8 代码压缩 + 资源压缩后 release APK 约 54 KB。
 
 ---
 
@@ -31,7 +32,7 @@ OLED 屏幕上长期固定显示的区域（状态栏、导航栏、短视频的
         ▼
 MaskAccessibilityService  ── 内存缓存 targets / enabled / editing
         │  过滤自身包名；高频系统临时层事件节流（字符串判断）
-        ├── 目标 App 窗口事件 → 按 (包名, 方向) 读取布局 → WindowManager.addView(TYPE_ACCESSIBILITY_OVERLAY)
+        ├── 目标 App 窗口事件 → 按 (包名, 内外屏, 方向) 读取布局 → WindowManager.addView(TYPE_ACCESSIBILITY_OVERLAY)
         ├── 非目标窗口事件但目标窗口仍在屏幕上（分屏 / 浮窗 / 音量面板）→ 忽略，保持遮罩
         └── 目标窗口已不在屏幕上 → 立即 removeView，并保存当前布局到对应槽位
                               ▲
@@ -46,8 +47,9 @@ MaskAccessibilityService  ── 内存缓存 targets / enabled / editing
 | 前台判定 | 只监听 `typeWindowStateChanged`，`notificationTimeout=300`；非目标窗口事件用 `getWindows()` 确认目标窗口是否仍在屏幕上 |
 | 多窗口 / 分屏 | `canRetrieveWindowContent=true` + `FLAG_RETRIEVE_INTERACTIVE_WINDOWS`（服务连接时动态设置）；仅在疑似离开时按需查询，高频系统层事件用 `lastWindowCheck` 节流 800ms，不订阅 `typeWindowsChanged` |
 | 覆盖层类型 | `TYPE_ACCESSIBILITY_OVERLAY` + `FLAG_NOT_TOUCHABLE`（编辑态去掉该标志以便拖动） |
-| 方向判定 | `WindowManager` 读取实际显示宽高（`Prefs.orientation()`），配合 `onConfigurationChanged` 系统回调，不轮询 |
-| 布局持久化 | `layout_<pkg>_port` / `layout_<pkg>_land`，格式 `id,x,y,w,h,color|...` |
+| 内外屏 / 方向判定 | `WindowManager` 一次读取实际显示宽高与密度（`Prefs.screenInfo()`），短边 ≥600dp 判内屏、否则外屏；宽 ≥ 高判横屏。配合 `onConfigurationChanged` 系统回调，不轮询 |
+| 布局持久化 | `layout_<pkg>_<inner\|outer>_<port\|land>`，格式 `id,x,y,w,h,color\|...`；旧版 `_port`/`_land` 无损迁移到内屏槽位 |
+| 跨屏起点 | 新槽位首次为空时，从另一块屏已保存布局按记录的两屏尺寸比例缩放；仅本地计算，零额外查询 |
 | 编辑归属 | `edit_pkg`（用户显式点选）与 `active_pkg`（运行时前台归属）分离，避免切应用时串配置 |
 | 退出抑制 | `leaveSuppressUntil` 时间戳抑制按 Home / 切系统设置后目标 App 延迟补发的窗口事件（2000ms，覆盖三星 1~2 秒的补发；非定时器） |
 | 服务恢复 | 普通模式三态检测 + 弹窗引导；Root 模式用 `su` 写回 `enabled_accessibility_services` 让系统重新绑定 |
@@ -147,7 +149,7 @@ adb install -r app/build/outputs/apk/release/app-release.apk
 ## 省电设计
 
 - 不使用 `Handler` / 定时器 / 轮询：三星等机型后台冻结会让延迟回调失效，且定时器本身产生唤醒；收到真实离开事件即时隐藏，既正确又省电。
-- 方向检测靠系统 `onConfigurationChanged` 回调 + `WindowManager` 实时读取，无额外唤醒。
+- 内外屏与方向检测靠系统 `onConfigurationChanged` 回调 + `WindowManager` 一次实时读取，无额外唤醒；跨屏缩放只用已记录的尺寸和本地计算，不查 OFF 屏幕、不增 Binder 调用。
 - 窗口列表按需查询：`getWindows()` 只在「疑似离开」时调用，`lastWindowCheck` 时间戳节流 800ms；高频系统临时层事件先用纯字符串判断短路，不订阅 `typeWindowsChanged`、不常驻抓取视图树。
 - `targets` / `enabled` / `editing` 缓存在内存，事件回调不读磁盘。
 - 结构（编辑态 / 颜色 / 条数）变化才重建 View，几何变化只走 `updateViewLayout`。
@@ -168,10 +170,10 @@ BurnInMask/
 │       ├── kotlin/com/example/burninmask/
 │       │   ├── MainActivity.kt           # 配置管理 UI、已设置应用栏、编辑入口
 │       │   ├── AppListActivity.kt        # 应用选择 + 搜索
-│       │   ├── MaskAccessibilityService.kt  # 事件过滤、方向切换、即时显示/隐藏
+│       │   ├── MaskAccessibilityService.kt  # 事件过滤、内外屏/方向槽位切换、即时显示/隐藏
 │       │   ├── MaskView.kt              # 可拖拽 / 四角缩放的遮挡条 View
 │       │   ├── RootBridge.kt            # Root 模式：su 写回无障碍服务开关
-│       │   └── Prefs.kt                 # 布局序列化、按应用×方向存取
+│       │   └── Prefs.kt                 # 布局序列化、按应用×内外屏×方向存取、旧配置迁移
 │       └── res/                         # 少量原生资源（布局 / 主题 / 无障碍配置 / 图标）
 ├── build.gradle.kts
 ├── settings.gradle.kts
@@ -190,8 +192,9 @@ BurnInMask/
 | 按 Home 后遮罩又被加回 | 目标 App 延迟补发一帧窗口事件 | 用 `leaveSuppressUntil` 时间戳抑制 2000ms，不使用定时器 |
 | 在目标 App 内调节音量时遮罩消失 | 三星 OneUI 音量面板 `VolumeStarStandardWindow`（`com.android.systemui`，`ty=VOLUME_OVERLAY`）会主动派发 `TYPE_WINDOW_STATE_CHANGED`，包名不在监控列表且类名未命中旧过滤规则，被误判为离开；`leaveSuppressUntil` 又抑制后续目标事件，遮罩一去不回 | `isTransientWindow()` 同时按系统 UI 包名与通用控件/面板类名过滤，音量面板、通知栏、输入法等临时层一律忽略；退出抑制延长到 2000ms，覆盖三星切系统设置后 1~2 秒的延迟补发 |
 | 分屏 / 多窗口（含浮窗）后遮罩消失 | 另一半应用获得焦点时系统派发 `TYPE_WINDOW_STATE_CHANGED`，旧逻辑把任何非目标窗口事件都当作离开，目标 App 其实仍在屏幕上 | 用 `getWindows()` 查当前屏幕上的交互窗口，只要目标 App 窗口仍在就忽略伴随事件；窗口列表按需查询并节流 800ms，无轮询、无定时器。真机验证：抖音 + 微信分屏/浮窗，点微信里的页面（`com.tencent.mm.plugin.ting.TingFlutterActivity`）遮罩保持 |
-| 横屏调完，竖屏布局被覆盖 | 用方向缓存作为写入依据 | 写入方向一律实时计算，槽位按 `port`/`land` 分开 |
-| 折叠屏方向判断不准 | `configuration.orientation` 与实际显示不一致 | 改用 `WindowManager` 实际宽高判断 |
+| 横屏调完，竖屏布局被覆盖 | 用方向缓存作为写入依据 | 写入槽位一律实时计算，按 `inner/outer × port/land` 分开 |
+| 折叠后内屏遮罩位置错位 | 内屏与外屏尺寸不同，共用一套绝对坐标 | 四槽位独立记忆；折叠/展开自动切到对应屏幕，新槽位首次为空时按两屏尺寸比例缩放出起点，再单独微调 |
+| 折叠屏方向判断不准 | `configuration.orientation` 与实际显示不一致 | 改用 `WindowManager` 实际宽高与密度判断 |
 | 完全退出（强制停止 / 划掉最近任务）后重进，配置还在但遮罩不显示 | 系统会停止无障碍服务，设置里的开关记录却可能残留，App 误报「已开启」而服务实际未绑定，收不到窗口事件 | 普通模式：三态检测服务真实运行状态并弹窗引导，到系统设置把「烧屏遮罩」关闭再重新打开，配置不会丢；Root 模式：打开 App 自动重连，无需手动；临时重连可用 `adb shell settings put secure enabled_accessibility_services com.example.burninmask/com.example.burninmask.MaskAccessibilityService` |
 | Root 模式提示未取得授权 | `su` 不存在、KernelSU/Magisk 未授权或授权弹窗超时（8 秒看门狗） | 确认已临时 root 并允许本 App 的 su 请求；或切回普通模式手动开启 |
 | 重连成功但遮罩没立刻出现 | 系统重新绑定无障碍服务时不会补发当前前台窗口事件 | 切到目标 App 产生一次窗口事件即可，无需再重连 |
@@ -206,7 +209,7 @@ BurnInMask/
 - 遮挡条使用**全屏绝对坐标**：分屏 / 自由窗口下虽不会消失，但仍按整块屏幕坐标绘制，可能延伸覆盖到另一半应用区域。若需要按半屏 bounds 裁剪，需另行改造布局存储与绘制。
 - 仅在普通应用界面生效，锁屏、系统 UI 不覆盖。
 - release 用 debug keystore 签名，仅自用 / 测试；正式分发请替换签名。
-- 已在三星 SM-F9680（Android 14）无线调试环境下验证。
+- 已在三星 SM-F9680（Android 14）无线调试环境下验证，含内屏/外屏折叠切换、横竖屏、分屏、控制中心等场景。
 
 ---
 

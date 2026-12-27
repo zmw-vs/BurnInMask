@@ -39,6 +39,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Prefs.migrateIfNeeded(this)
         setContentView(R.layout.activity_main)
 
         // 冷启动（进程被强制停止 / 划掉最近任务后重新进入）：清掉残留的编辑态。
@@ -131,20 +132,27 @@ class MainActivity : Activity() {
             Prefs.setEditPkg(this, pkg)
         }
         if (pkg.isNotEmpty()) {
-            Prefs.setBars(this, Prefs.getBarsFor(this, pkg, Prefs.orientation(this)))
+            val info = Prefs.screenInfo(this)
+            Prefs.recordScreenSize(this, info.slot, info)
+            var bars = Prefs.getBarsFor(this, pkg, info.slot)
+            if (bars.isEmpty() && !Prefs.hasSlotKey(this, pkg, info.slot)) {
+                bars = Prefs.seedFromOtherScreen(this, pkg, info.slot, info)
+                if (bars.isNotEmpty()) Prefs.setBarsFor(this, pkg, info.slot, bars)
+            }
+            Prefs.setBars(this, bars)
         }
     }
 
     /** 切换到某个应用的配置：设置编辑目标 + 加载其布局（新应用则清空 = 全新配置） */
     private fun selectApp(pkg: String) {
         Prefs.setEditPkg(this, pkg)
-        val orient = Prefs.orientation(this)
-        val saved = Prefs.getBarsFor(this, pkg, orient)
+        val slot = Prefs.slot(this)
+        val saved = Prefs.getBarsFor(this, pkg, slot)
         Prefs.setBars(this, saved)
         // 服务通过 edit_pkg 的 pref 回调同步加载，无需额外通知
         refreshUI()
         val name = appLabel(pkg)
-        if (Prefs.hasConfig(this, pkg, orient)) {
+        if (Prefs.hasConfig(this, pkg, slot)) {
             Toast.makeText(this, "已载入「$name」的配置", Toast.LENGTH_SHORT).show()
         } else {
             Toast.makeText(this, "「$name」是全新配置，请添加遮挡条", Toast.LENGTH_SHORT).show()
@@ -197,7 +205,7 @@ class MainActivity : Activity() {
         Prefs.setBars(this, bars)
         val pkg = Prefs.getEditPkg(this)
         if (pkg.isNotEmpty()) {
-            Prefs.setBarsFor(this, pkg, Prefs.orientation(this), bars)
+            Prefs.setBarsFor(this, pkg, Prefs.slot(this), bars)
         }
     }
 
@@ -361,8 +369,8 @@ class MainActivity : Activity() {
         }
 
         val editPkg = Prefs.getEditPkg(this)
-        val orient = Prefs.orientation(this)
-        val orientName = if (orient == "land") "横屏" else "竖屏"
+        val info = Prefs.screenInfo(this)
+        val slotName = "${if (info.isInner) "内屏" else "外屏"}·${if (info.isLand) "横屏" else "竖屏"}"
 
         // ===== 已设置应用栏 =====
         configRow.removeAllViews()
@@ -378,7 +386,8 @@ class MainActivity : Activity() {
             for (pkg in sorted) {
                 val selected = pkg == editPkg
                 val has = configured.contains(pkg) ||
-                    Prefs.hasConfig(this, pkg, "port") || Prefs.hasConfig(this, pkg, "land")
+                    Prefs.hasConfig(this, pkg, "inner_port") || Prefs.hasConfig(this, pkg, "inner_land") ||
+                    Prefs.hasConfig(this, pkg, "outer_port") || Prefs.hasConfig(this, pkg, "outer_land")
                 val b = Button(this).apply {
                     text = "${appLabel(pkg)}  " + (if (has) "✓ 已配置" else "＋ 未配置") +
                         (if (selected) "  ← 当前" else "")
@@ -403,9 +412,9 @@ class MainActivity : Activity() {
         configTitle.text = if (editPkg.isEmpty()) {
             "当前配置：未选择应用"
         } else {
-            "当前配置：${appLabel(editPkg)}（$orientName）\n" +
+            "当前配置：${appLabel(editPkg)}（$slotName）\n" +
                 (if (bars.isEmpty()) "暂无遮挡条 —— 全新配置，点“添加遮挡条”开始"
-                else "共 ${bars.size} 条遮挡条（横屏/竖屏各自独立记忆）")
+                else "共 ${bars.size} 条遮挡条（内屏/外屏、横屏/竖屏各自独立记忆）")
         }
 
         btnEdit.text = if (Prefs.isEditing(this)) "完成编辑" else "开始编辑"
