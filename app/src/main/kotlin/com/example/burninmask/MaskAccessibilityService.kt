@@ -29,10 +29,13 @@ import android.view.accessibility.AccessibilityEvent
  * 3. 内外屏与方向在同一次 WindowManager 读取中得出 + 系统配置回调，无轮询、无定时器。
  * 4. 高频日志默认关闭，仅保留关键节点。
  * 5. 隐藏时 removeView 彻底释放窗口，非目标 App 时零合成层。
- * 6. 窗口列表只在"疑似离开"时按需查询一次 getWindows()，单次遍历得出全部信号；
- *    高频系统层事件用时间戳节流（800ms），不订阅 typeWindowsChanged，无常驻唤醒。
+ * 6. 窗口列表只在"疑似离开"或"离开后目标 App 补发事件"时按需查询一次 getWindows()，
+ *    单次遍历得出全部信号；高频系统层事件用时间戳节流（800ms），不订阅 typeWindowsChanged，
+ *    无常驻唤醒。桌面事件直接判离开，省去一次查询。
  *    系统面板（控制中心/通知栏/音量）覆盖时 OneUI 会把应用窗口移出交互窗口列表，
  *    此时按"没有其它应用窗口出现"判定为覆盖而非切出，不额外增加任何查询。
+ * 7. 离开后快速切回或转场瞬间 getWindows() 可能滞后，此时才按需查一次活动窗口根包名
+ *    作兜底；桌面空闲时零查询、零唤醒。
  */
 class MaskAccessibilityService : AccessibilityService() {
 
@@ -47,11 +50,11 @@ class MaskAccessibilityService : AccessibilityService() {
     // "当前工作布局属于哪个槽位"，仅用于检测内外屏/方向变化以便载新槽位。
     // 绝不作为写入依据——写入一律实时计算（见 MaskView 回调 / MainActivity）。
     private var appliedSlot = ""
-    // 退出后的抑制窗口：按 Home 后目标 App 会派发一个延迟的残留窗口事件，
-    // 用时间戳抑制（非定时器，进程冻结也不受影响），避免遮罩被误重新加回。
-    private var leaveSuppressUntil = 0L
+    // 无定时器、无轮询：按 Home 后目标 App 的残留事件由窗口信号直接辨别
     // 窗口列表查询节流时间戳：高频系统层事件不重复查 getWindows()（非定时器）
     private var lastWindowCheck = 0L
+    // 上一次 scanWindows() 命中的目标 App 包名（单次遍历内复用，无新对象分配）
+    private var onScreenTarget: String? = null
 
     // ===== 配置内存缓存：避免每次事件都读 SharedPreferences =====
     private var cachedTargets: Set<String> = emptySet()
@@ -115,6 +118,8 @@ class MaskAccessibilityService : AccessibilityService() {
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
         syncLayoutSlot()
+        // 折叠/旋转是低频系统回调，绕过节流核对一次，避免快速切回时撞上 800ms 节流窗口
+        if (!inTarget) tryEnterFromWindowSignal(force = true)
         refresh()
         if (DEBUG_LOG) Log.d(TAG, "onConfigurationChanged slot=$appliedSlot")
     }
@@ -157,8 +162,21 @@ class MaskAccessibilityService : AccessibilityService() {
         if (DEBUG_LOG) Log.d(TAG, "evt pkg=$pkg cls=$cls inTarget=$inTarget")
 
         if (cachedTargets.contains(pkg)) {
-            // 抑制退出后的目标 App 残留事件（按 Home 后抖音会补发一帧）
-            if (!inTarget && System.currentTimeMillis() < leaveSuppressUntil) return
+            // 按 Home 后目标 App 会补发残留的窗口事件。不再用 2 秒盲时间抑制
+            // （会把"快速切回目标 App"的真实进入一起吞掉），改为按需看一次窗口列表：
+            // 只有明确拿到列表且其中没有目标窗口，才判为残留事件忽略。
+            if (!inTarget) {
+                val flags = scanWindows()
+                lastWindowCheck = System.currentTimeMillis()
+                if ((flags and WIN_LIST_OK) != 0 && (flags and WIN_TARGET) == 0) {
+                    // getWindows() 在转场瞬间可能尚未列出目标窗口，用活动窗口根包名兜底
+                    val activeRootPkg = try { rootInActiveWindow?.packageName?.toString() } catch (_: Exception) { null }
+                    if (activeRootPkg != pkg) {
+                        if (DEBUG_LOG) Log.d(TAG, "ignore stale target event: $pkg cls=$cls active=$activeRootPkg")
+                        return
+                    }
+                }
+            }
             // 进入/切换目标 App 时先校准方向（实时读，零额外唤醒）
             syncLayoutSlot()
             // 编辑态：布局归属完全由「已设置应用」栏的 edit_pkg 决定，
@@ -178,30 +196,62 @@ class MaskAccessibilityService : AccessibilityService() {
             if (inTarget && !cachedEditing) {
                 val now = System.currentTimeMillis()
                 val transient = isTransientWindow(pkg, cls)
-                // 高频系统层事件节流，避免每个事件都查询窗口列表（省电）
-                if (transient && now - lastWindowCheck < WINDOW_CHECK_THROTTLE_MS) {
-                    if (DEBUG_LOG) Log.d(TAG, "ignore transient: $pkg cls=$cls")
-                    return
+                // 桌面是明确的离开信号，且 Home 退场动画期间目标窗口可能仍在列表里，
+                // 直接判离开，避免遮罩残留在桌面；同时省去这一次 getWindows() 查询。
+                val isHome = pkg.contains("launcher", true) && cls.contains("Launcher", true)
+                if (!isHome) {
+                    // 高频系统层事件节流，避免每个事件都查询窗口列表（省电）
+                    if (transient && now - lastWindowCheck < WINDOW_CHECK_THROTTLE_MS) {
+                        if (DEBUG_LOG) Log.d(TAG, "ignore transient: $pkg cls=$cls")
+                        return
+                    }
+                    lastWindowCheck = now
+                    // 一次 Binder 查询 + 一次内存遍历，得出全部信号，不增加任何唤醒。
+                    val flags = scanWindows()
+                    // 控制中心/通知栏完全展开时 OneUI 会把应用窗口从交互窗口列表移除，
+                    // 此时列表里只剩系统层窗口。没有新应用窗口出现就不算切出。
+                    val overlayOnly = transient && (flags and WIN_LIST_OK) != 0 && (flags and WIN_OTHER) == 0
+                    if ((flags and WIN_TARGET) != 0 || overlayOnly) {
+                        if (DEBUG_LOG) Log.d(TAG, "ignore companion: $pkg cls=$cls overlayOnly=$overlayOnly")
+                        return
+                    }
                 }
-                lastWindowCheck = now
-                // 一次 Binder 查询 + 一次内存遍历，得出全部信号，不增加任何唤醒。
-                val flags = scanWindows()
-                // 控制中心/通知栏完全展开时 OneUI 会把应用窗口从交互窗口列表移除，
-                // 此时列表里只剩系统层窗口。没有新应用窗口出现就不算切出。
-                val overlayOnly = transient && (flags and WIN_LIST_OK) != 0 && (flags and WIN_OTHER) == 0
-                if ((flags and WIN_TARGET) != 0 || overlayOnly) {
-                    if (DEBUG_LOG) Log.d(TAG, "ignore companion: $pkg cls=$cls overlayOnly=$overlayOnly")
-                    return
-                }
-                if (DEBUG_LOG) Log.d(TAG, "leave target: $pkg cls=$cls")
+                if (DEBUG_LOG) Log.d(TAG, "leave target: $pkg cls=$cls home=$isHome")
                 inTarget = false
-                leaveSuppressUntil = now + LEAVE_SUPPRESS_MS
                 activePackage?.let { saveLayoutFor(it, appliedSlot) }
                 setVisible(false)
             }
             // 忽略的伴随窗口不更新 currentPackage、不改 inTarget、不动遮罩
             currentPackage = pkg
+            // 补漏：从桌面快速切回后台仍存活的目标 Activity 时，系统可能不派发
+            // 目标窗口状态事件。借用随后到达的任意窗口事件核对一次窗口信号。
+            if (!inTarget && !cachedEditing) tryEnterFromWindowSignal()
         }
+    }
+
+    /**
+     * 窗口信号补漏：复用现有事件流做一次按需查询（800ms 节流，无轮询/定时器/订阅）。
+     * 只有目标 App 的 TYPE_APPLICATION 窗口确实在屏幕上时才进入并显示。
+     */
+    private fun tryEnterFromWindowSignal(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastWindowCheck < WINDOW_CHECK_THROTTLE_MS) return
+        lastWindowCheck = now
+        val flags = scanWindows()
+        if ((flags and WIN_TARGET) == 0) {
+            // 仅在窗口列表没命中时才查活动窗口根包名（正常进入零额外调用）
+            val activeRootPkg = try { rootInActiveWindow?.packageName?.toString() } catch (_: Exception) { null }
+            if (activeRootPkg != null && cachedTargets.contains(activeRootPkg)) {
+                onScreenTarget = activeRootPkg
+            } else return
+        }
+        val target = onScreenTarget ?: return
+        syncLayoutSlot()
+        if (target != activePackage) loadLayoutFor(target, appliedSlot)
+        inTarget = true
+        currentPackage = target
+        if (DEBUG_LOG) Log.d(TAG, "enter via window signal: $target")
+        showMask()
     }
 
     /**
@@ -255,6 +305,7 @@ class MaskAccessibilityService : AccessibilityService() {
      * 保证真实切出一定能隐藏。
      */
     private fun scanWindows(): Int {
+        onScreenTarget = null
         val wins = try { windows } catch (e: Exception) { null } ?: return 0
         if (DEBUG_LOG) {
             Log.d(TAG, "windows=${wins.size} " + wins.joinToString("|") { w ->
@@ -269,8 +320,10 @@ class MaskAccessibilityService : AccessibilityService() {
             if (w.type != android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION) continue
             val p = try { w.root?.packageName?.toString() } catch (e: Exception) { null } ?: continue
             if (p == packageName) continue
-            if (cachedTargets.contains(p)) flags = flags or WIN_TARGET
-            else if (!isTransientWindow(p, "")) flags = flags or WIN_OTHER
+            if (cachedTargets.contains(p)) {
+                flags = flags or WIN_TARGET
+                if (onScreenTarget == null) onScreenTarget = p
+            } else if (!isTransientWindow(p, "")) flags = flags or WIN_OTHER
         }
         return flags
     }
@@ -468,10 +521,6 @@ class MaskAccessibilityService : AccessibilityService() {
         private const val TAG = "BurnInMask"
         // 调试日志开关：日常 false 省电，排查时改 true 重编译
         private const val DEBUG_LOG = false
-        // 退出抑制时长：覆盖按 Home / 切到系统设置后目标 App 延迟补发的残留窗口事件。
-        // 三星 OneUI 实测补发在离开后 1~2 秒之间，800ms 不够，遮罩会重新出现在设置页。
-        // 纯时间戳比较，无定时器、无轮询、零耗电。
-        private const val LEAVE_SUPPRESS_MS = 2000L
         // 窗口列表查询的最小间隔：限制 getWindows() 频率，无轮询、无定时器
         private const val WINDOW_CHECK_THROTTLE_MS = 800L
         // scanWindows() 的信号位：拿到非空列表 / 有目标 App 窗口 / 有其它应用窗口

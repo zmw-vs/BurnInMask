@@ -44,14 +44,14 @@ MaskAccessibilityService  ── 内存缓存 targets / enabled / editing
 
 | 机制 | 实现 |
 | --- | --- |
-| 前台判定 | 只监听 `typeWindowStateChanged`，`notificationTimeout=300`；非目标窗口事件用 `getWindows()` 确认目标窗口是否仍在屏幕上 |
-| 多窗口 / 分屏 | `canRetrieveWindowContent=true` + `FLAG_RETRIEVE_INTERACTIVE_WINDOWS`（服务连接时动态设置）；仅在疑似离开时按需查询，高频系统层事件用 `lastWindowCheck` 节流 800ms，不订阅 `typeWindowsChanged` |
+| 前台判定 | 只监听 `typeWindowStateChanged`，`notificationTimeout=300`；非目标窗口事件用 `getWindows()` 确认目标窗口是否仍在屏幕上；桌面事件（包名与类名均含 Launcher）直接判离开 |
+| 多窗口 / 分屏 | `canRetrieveWindowContent=true` + `FLAG_RETRIEVE_INTERACTIVE_WINDOWS`（服务连接时动态设置）；仅在疑似离开/离开后补发事件时按需查询，高频系统层事件用 `lastWindowCheck` 节流 800ms，不订阅 `typeWindowsChanged` |
 | 覆盖层类型 | `TYPE_ACCESSIBILITY_OVERLAY` + `FLAG_NOT_TOUCHABLE`（编辑态去掉该标志以便拖动） |
 | 内外屏 / 方向判定 | `WindowManager` 一次读取实际显示宽高与密度（`Prefs.screenInfo()`），短边 ≥600dp 判内屏、否则外屏；宽 ≥ 高判横屏。配合 `onConfigurationChanged` 系统回调，不轮询 |
 | 布局持久化 | `layout_<pkg>_<inner\|outer>_<port\|land>`，格式 `id,x,y,w,h,color\|...`；旧版 `_port`/`_land` 无损迁移到内屏槽位 |
 | 跨屏起点 | 新槽位首次为空时，从另一块屏已保存布局按记录的两屏尺寸比例缩放；仅本地计算，零额外查询 |
 | 编辑归属 | `edit_pkg`（用户显式点选）与 `active_pkg`（运行时前台归属）分离，避免切应用时串配置 |
-| 退出抑制 | `leaveSuppressUntil` 时间戳抑制按 Home / 切系统设置后目标 App 延迟补发的窗口事件（2000ms，覆盖三星 1~2 秒的补发；非定时器） |
+| 离开后残留事件 | 不用盲时间抑制（会吞掉快速切回的真实进入事件）；按 `getWindows()` + 活动窗口根包名辨别目标窗口是否真在屏幕上，只有明确不在才忽略，非定时器、无轮询 |
 | 服务恢复 | 普通模式三态检测 + 弹窗引导；Root 模式用 `su` 写回 `enabled_accessibility_services` 让系统重新绑定 |
 
 ---
@@ -150,7 +150,7 @@ adb install -r app/build/outputs/apk/release/app-release.apk
 
 - 不使用 `Handler` / 定时器 / 轮询：三星等机型后台冻结会让延迟回调失效，且定时器本身产生唤醒；收到真实离开事件即时隐藏，既正确又省电。
 - 内外屏与方向检测靠系统 `onConfigurationChanged` 回调 + `WindowManager` 一次实时读取，无额外唤醒；跨屏缩放只用已记录的尺寸和本地计算，不查 OFF 屏幕、不增 Binder 调用。
-- 窗口列表按需查询：`getWindows()` 只在「疑似离开」时调用，`lastWindowCheck` 时间戳节流 800ms；高频系统临时层事件先用纯字符串判断短路，不订阅 `typeWindowsChanged`、不常驻抓取视图树。
+- 窗口列表按需查询：`getWindows()` 只在「疑似离开」或「离开后目标 App 补发事件」时调用，`lastWindowCheck` 时间戳节流 800ms；高频系统临时层事件先用纯字符串判断短路，不订阅 `typeWindowsChanged`、不常驻抓取视图树。转场瞬间列表滞后时才按需查一次 `rootInActiveWindow` 兜底，桌面空闲零查询。
 - `targets` / `enabled` / `editing` 缓存在内存，事件回调不读磁盘。
 - 结构（编辑态 / 颜色 / 条数）变化才重建 View，几何变化只走 `updateViewLayout`。
 - 隐藏时 `removeView` 彻底释放窗口，而非 `GONE` 留空壳；非目标应用时零 overlay 窗口、零合成层开销。
@@ -189,8 +189,9 @@ BurnInMask/
 | --- | --- | --- |
 | 进入目标 App 约 1 秒后遮罩消失 | 自身 overlay View 与系统悬浮层（如三星 `com.samsung.android.sidegesturepad` 的 `android.widget.FrameLayout`）派发窗口事件，被误判为离开 | 忽略自身包名与通用控件类名，见 `isTransientWindow()` |
 | 退出应用后遮罩不消失 | 后台冻结导致 `Handler.postDelayed` 延迟回调失效 | 已改为收到真实离开事件即时隐藏 |
-| 按 Home 后遮罩又被加回 | 目标 App 延迟补发一帧窗口事件 | 用 `leaveSuppressUntil` 时间戳抑制 2000ms，不使用定时器 |
-| 在目标 App 内调节音量时遮罩消失 | 三星 OneUI 音量面板 `VolumeStarStandardWindow`（`com.android.systemui`，`ty=VOLUME_OVERLAY`）会主动派发 `TYPE_WINDOW_STATE_CHANGED`，包名不在监控列表且类名未命中旧过滤规则，被误判为离开；`leaveSuppressUntil` 又抑制后续目标事件，遮罩一去不回 | `isTransientWindow()` 同时按系统 UI 包名与通用控件/面板类名过滤，音量面板、通知栏、输入法等临时层一律忽略；退出抑制延长到 2000ms，覆盖三星切系统设置后 1~2 秒的延迟补发 |
+| 按 Home 后遮罩又被加回 | 目标 App 延迟补发一帧窗口事件；或 Home 退场动画期间窗口列表仍含目标窗口 | 桌面事件直接判离开；补发的残留事件按 `getWindows()` + 活动窗口根包名辨别，窗口不在屏幕即忽略，不使用定时器 |
+| 切到桌面再快速回抖音遮罩消失 | 旧版用 2000ms 盲时间抑制残留事件，把快速切回的真实进入一起吞掉；且 resume 已存活 Activity 时系统可能不再派发目标窗口状态事件 | 改用窗口信号辨别残留事件；通过已有事件流与 `onConfigurationChanged` 补漏，零轮询、零定时器 |
+| 在目标 App 内调节音量时遮罩消失 | 三星 OneUI 音量面板 `VolumeStarStandardWindow`（`com.android.systemui`，`ty=VOLUME_OVERLAY`）会主动派发 `TYPE_WINDOW_STATE_CHANGED`，包名不在监控列表且类名未命中旧过滤规则，被误判为离开 | `isTransientWindow()` 同时按系统 UI 包名与通用控件/面板类名过滤，音量面板、通知栏、输入法等临时层一律忽略；窗口列表仍含目标窗口或只剩系统层时判为覆盖而非切出 |
 | 分屏 / 多窗口（含浮窗）后遮罩消失 | 另一半应用获得焦点时系统派发 `TYPE_WINDOW_STATE_CHANGED`，旧逻辑把任何非目标窗口事件都当作离开，目标 App 其实仍在屏幕上 | 用 `getWindows()` 查当前屏幕上的交互窗口，只要目标 App 窗口仍在就忽略伴随事件；窗口列表按需查询并节流 800ms，无轮询、无定时器。真机验证：抖音 + 微信分屏/浮窗，点微信里的页面（`com.tencent.mm.plugin.ting.TingFlutterActivity`）遮罩保持 |
 | 横屏调完，竖屏布局被覆盖 | 用方向缓存作为写入依据 | 写入槽位一律实时计算，按 `inner/outer × port/land` 分开 |
 | 折叠后内屏遮罩位置错位 | 内屏与外屏尺寸不同，共用一套绝对坐标 | 四槽位独立记忆；折叠/展开自动切到对应屏幕，新槽位首次为空时按两屏尺寸比例缩放出起点，再单独微调 |
