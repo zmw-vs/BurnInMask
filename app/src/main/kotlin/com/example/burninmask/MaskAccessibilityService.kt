@@ -29,9 +29,10 @@ import android.view.accessibility.AccessibilityEvent
  * 3. 内外屏与方向在同一次 WindowManager 读取中得出 + 系统配置回调，无轮询、无定时器。
  * 4. 高频日志默认关闭，仅保留关键节点。
  * 5. 隐藏时 removeView 彻底释放窗口，非目标 App 时零合成层。
- * 6. 窗口列表只在"疑似离开"或"离开后目标 App 补发事件"时按需查询一次 getWindows()，
- *    单次遍历得出全部信号；高频系统层事件用时间戳节流（800ms），不订阅 typeWindowsChanged，
- *    无常驻唤醒。桌面事件直接判离开，省去一次查询。
+ * 6. 窗口列表只在"疑似离开"、目标 App 事件前台核对或离开后补发事件时按需查询一次 getWindows()，
+ *    单次遍历得出全部信号；高频事件用时间戳节流（800ms），不订阅 typeWindowsChanged，
+ *    无常驻唤醒。桌面事件结合包名/类名与窗口 z 序（桌面是否盖在目标之上）双重判定，
+ *    避免 OneUI 控制中心借用 launcher 包名误判，也避免 Home 退场动画把遮罩拉回桌面。
  *    系统面板（控制中心/通知栏/音量）覆盖时 OneUI 会把应用窗口移出交互窗口列表，
  *    此时按"没有其它应用窗口出现"判定为覆盖而非切出，不额外增加任何查询。
  * 7. 离开后快速切回或转场瞬间 getWindows() 可能滞后，此时才按需查一次活动窗口根包名
@@ -55,6 +56,9 @@ class MaskAccessibilityService : AccessibilityService() {
     private var lastWindowCheck = 0L
     // 上一次 scanWindows() 命中的目标 App 包名（单次遍历内复用，无新对象分配）
     private var onScreenTarget: String? = null
+    // 由桌面事件明确离开后置位：此后窗口信号补漏必须先确认桌面窗口不再盖在目标窗口之上，
+    // 防止 Home 退场动画中目标窗口尚未销毁时把遮罩重新拉回桌面
+    private var leftByHome = false
 
     // ===== 配置内存缓存：避免每次事件都读 SharedPreferences =====
     private var cachedTargets: Set<String> = emptySet()
@@ -162,12 +166,33 @@ class MaskAccessibilityService : AccessibilityService() {
         if (DEBUG_LOG) Log.d(TAG, "evt pkg=$pkg cls=$cls inTarget=$inTarget")
 
         if (cachedTargets.contains(pkg)) {
+            val now = System.currentTimeMillis()
+            // 即使 inTarget=true，也按需核对桌面是否已在前台：
+            // Home 手势有时不派发桌面窗口事件，只派发目标 App 的后台残留事件；
+            // 若不核对就会把遮罩一直挂在桌面。800ms 节流，事件驱动、无定时器/轮询。
+            if (inTarget && !cachedEditing && now - lastWindowCheck >= WINDOW_CHECK_THROTTLE_MS) {
+                val flags = scanWindows()
+                lastWindowCheck = now
+                if ((flags and WIN_HOME_FRONT) != 0) {
+                    if (DEBUG_LOG) Log.d(TAG, "leave by front check: $pkg")
+                    inTarget = false
+                    leftByHome = true
+                    activePackage?.let { saveLayoutFor(it, appliedSlot) }
+                    setVisible(false)
+                    return
+                }
+            }
             // 按 Home 后目标 App 会补发残留的窗口事件。不再用 2 秒盲时间抑制
             // （会把"快速切回目标 App"的真实进入一起吞掉），改为按需看一次窗口列表：
             // 只有明确拿到列表且其中没有目标窗口，才判为残留事件忽略。
             if (!inTarget) {
                 val flags = scanWindows()
                 lastWindowCheck = System.currentTimeMillis()
+                // 桌面窗口在目标窗口之上：这是 Home 退场期间的残留事件，绝不重新进入
+                if ((flags and WIN_HOME_FRONT) != 0) {
+                    if (DEBUG_LOG) Log.d(TAG, "ignore stale target event: home above $pkg")
+                    return
+                }
                 if ((flags and WIN_LIST_OK) != 0 && (flags and WIN_TARGET) == 0) {
                     // getWindows() 在转场瞬间可能尚未列出目标窗口，用活动窗口根包名兜底
                     val activeRootPkg = try { rootInActiveWindow?.packageName?.toString() } catch (_: Exception) { null }
@@ -188,6 +213,7 @@ class MaskAccessibilityService : AccessibilityService() {
                 }
                 inTarget = true
             }
+            leftByHome = false
             currentPackage = pkg
             showMask()
         } else {
@@ -198,26 +224,33 @@ class MaskAccessibilityService : AccessibilityService() {
                 val transient = isTransientWindow(pkg, cls)
                 // 桌面是明确的离开信号，且 Home 退场动画期间目标窗口可能仍在列表里，
                 // 直接判离开，避免遮罩残留在桌面；同时省去这一次 getWindows() 查询。
-                val isHome = pkg.contains("launcher", true) && cls.contains("Launcher", true)
-                if (!isHome) {
-                    // 高频系统层事件节流，避免每个事件都查询窗口列表（省电）
-                    if (transient && now - lastWindowCheck < WINDOW_CHECK_THROTTLE_MS) {
+                val isHomeDirect = isHomePackage(pkg) && cls.contains("Launcher", true)
+                var leaveByWindow = false
+                if (!isHomeDirect) {
+                    // 高频系统层事件节流，避免每个事件都查询窗口列表（省电）；
+                    // 桌面包事件不受节流，保证回到桌面一定能被识别
+                    if (transient && !isHomePackage(pkg) && now - lastWindowCheck < WINDOW_CHECK_THROTTLE_MS) {
                         if (DEBUG_LOG) Log.d(TAG, "ignore transient: $pkg cls=$cls")
                         return
                     }
                     lastWindowCheck = now
                     // 一次 Binder 查询 + 一次内存遍历，得出全部信号，不增加任何唤醒。
                     val flags = scanWindows()
+                    // 桌面窗口在目标窗口之上：即使 OneUI 把该事件包装成 FrameLayout 等系统层类名，
+                    // 也是真实回到桌面，不能当作系统面板覆盖。
+                    leaveByWindow = (flags and WIN_HOME_FRONT) != 0
                     // 控制中心/通知栏完全展开时 OneUI 会把应用窗口从交互窗口列表移除，
                     // 此时列表里只剩系统层窗口。没有新应用窗口出现就不算切出。
-                    val overlayOnly = transient && (flags and WIN_LIST_OK) != 0 && (flags and WIN_OTHER) == 0
-                    if ((flags and WIN_TARGET) != 0 || overlayOnly) {
+                    val overlayOnly = !leaveByWindow && transient &&
+                        (flags and WIN_LIST_OK) != 0 && (flags and WIN_OTHER) == 0
+                    if (!leaveByWindow && ((flags and WIN_TARGET) != 0 || overlayOnly)) {
                         if (DEBUG_LOG) Log.d(TAG, "ignore companion: $pkg cls=$cls overlayOnly=$overlayOnly")
                         return
                     }
                 }
-                if (DEBUG_LOG) Log.d(TAG, "leave target: $pkg cls=$cls home=$isHome")
+                if (DEBUG_LOG) Log.d(TAG, "leave target: $pkg cls=$cls home=$isHomeDirect win=$leaveByWindow")
                 inTarget = false
+                leftByHome = isHomeDirect || leaveByWindow
                 activePackage?.let { saveLayoutFor(it, appliedSlot) }
                 setVisible(false)
             }
@@ -238,12 +271,22 @@ class MaskAccessibilityService : AccessibilityService() {
         if (!force && now - lastWindowCheck < WINDOW_CHECK_THROTTLE_MS) return
         lastWindowCheck = now
         val flags = scanWindows()
+        if ((flags and WIN_HOME_FRONT) != 0) {
+            if (DEBUG_LOG) Log.d(TAG, "skip window-signal enter: home above")
+            return
+        }
         if ((flags and WIN_TARGET) == 0) {
             // 仅在窗口列表没命中时才查活动窗口根包名（正常进入零额外调用）
             val activeRootPkg = try { rootInActiveWindow?.packageName?.toString() } catch (_: Exception) { null }
             if (activeRootPkg != null && cachedTargets.contains(activeRootPkg)) {
                 onScreenTarget = activeRootPkg
             } else return
+        }
+        // 刚由桌面离开：只有活动窗口根确实已回到目标 App 才允许补漏进入，
+        // 否则退场动画中残留的目标窗口会让遮罩留在桌面
+        if (leftByHome) {
+            val activeRootPkg = try { rootInActiveWindow?.packageName?.toString() } catch (_: Exception) { null }
+            if (activeRootPkg == null || isHomePackage(activeRootPkg)) return
         }
         val target = onScreenTarget ?: return
         syncLayoutSlot()
@@ -298,6 +341,8 @@ class MaskAccessibilityService : AccessibilityService() {
             cls.contains("Keyguard", true)
     }
 
+    private fun isHomePackage(pkg: String): Boolean = pkg.contains("launcher", true)
+
     /**
      * 一次 Binder 查询 + 一次内存遍历，得出窗口信号位。
      * 只在"疑似离开"时按需查询，事件驱动、无轮询、无定时器、无额外对象分配。
@@ -315,15 +360,31 @@ class MaskAccessibilityService : AccessibilityService() {
         }
         if (wins.isEmpty()) return 0
         var flags = WIN_LIST_OK
+        var targetIndex = -1
+        var homeIndex = -1
+        var otherIndex = -1
+        var index = 0
         for (w in wins) {
             // 只认 TYPE_APPLICATION 窗口，root 可能取不到（安全窗口 / 窗口正在销毁）
             if (w.type != android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION) continue
             val p = try { w.root?.packageName?.toString() } catch (e: Exception) { null } ?: continue
             if (p == packageName) continue
+            val i = index++
             if (cachedTargets.contains(p)) {
                 flags = flags or WIN_TARGET
                 if (onScreenTarget == null) onScreenTarget = p
-            } else if (!isTransientWindow(p, "")) flags = flags or WIN_OTHER
+                targetIndex = i
+            } else if (isHomePackage(p)) {
+                homeIndex = i
+            } else if (!isTransientWindow(p, "")) {
+                flags = flags or WIN_OTHER
+                otherIndex = i
+            }
+        }
+        // getWindows() 按 z 序从底到顶排列：桌面窗口位于所有应用窗口之上即桌面在前台
+        // （同时覆盖"目标窗口仍在退场动画中"与"目标窗口已消失"两种情形）
+        if (homeIndex >= 0 && homeIndex > targetIndex && homeIndex > otherIndex) {
+            flags = flags or WIN_HOME_FRONT
         }
         return flags
     }
@@ -510,7 +571,13 @@ class MaskAccessibilityService : AccessibilityService() {
         for (view in views.values) {
             try {
                 wm.removeView(view)
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                if (DEBUG_LOG) Log.e(TAG, "removeView failed: ${e.message}")
+                try {
+                    wm.removeViewImmediate(view)
+                } catch (e2: Exception) {
+                    if (DEBUG_LOG) Log.e(TAG, "removeViewImmediate failed: ${e2.message}")
+                }
             }
         }
         views.clear()
@@ -527,5 +594,6 @@ class MaskAccessibilityService : AccessibilityService() {
         private const val WIN_LIST_OK = 1
         private const val WIN_TARGET = 2
         private const val WIN_OTHER = 4
+        private const val WIN_HOME_FRONT = 8
     }
 }

@@ -19,7 +19,7 @@ OLED 屏幕上长期固定显示的区域（状态栏、导航栏、短视频的
 - **无需 root / 悬浮窗权限**：基于 `AccessibilityService` + `TYPE_ACCESSIBILITY_OVERLAY`，只申请无障碍服务开关。
 - **普通 / Root 双模式可选**：普通模式完全免 root，强停后引导去设置里重开；Root 模式在打开 App 时用 `su` 自动重连无障碍服务，无需手动进设置。
 - **分屏 / 多窗口兼容**：分屏、自由窗口下另一半应用或浮窗的窗口事件不会让遮罩消失；以「目标 App 窗口是否仍在屏幕上」判定是否离开，而非靠类名猜。
-- **极致省电**：无 Handler 定时器、无轮询；只在疑似离开时按需查询一次窗口列表并做时间戳节流，配置内存缓存，非目标应用时彻底移除 overlay 窗口（零合成层）。
+- **极致省电**：无 Handler 定时器、无轮询；只在疑似离开或目标 App 事件前台核对时按需查询一次窗口列表并做时间戳节流，配置内存缓存，非目标应用时彻底移除 overlay 窗口（零合成层）。
 - **极小体积**：Kotlin + 原生 View，无 AndroidX、无 kotlin-stdlib 显式依赖、无第三方库；R8 代码压缩 + 资源压缩后 release APK 约 54 KB。
 
 ---
@@ -150,7 +150,8 @@ adb install -r app/build/outputs/apk/release/app-release.apk
 
 - 不使用 `Handler` / 定时器 / 轮询：三星等机型后台冻结会让延迟回调失效，且定时器本身产生唤醒；收到真实离开事件即时隐藏，既正确又省电。
 - 内外屏与方向检测靠系统 `onConfigurationChanged` 回调 + `WindowManager` 一次实时读取，无额外唤醒；跨屏缩放只用已记录的尺寸和本地计算，不查 OFF 屏幕、不增 Binder 调用。
-- 窗口列表按需查询：`getWindows()` 只在「疑似离开」或「离开后目标 App 补发事件」时调用，`lastWindowCheck` 时间戳节流 800ms；高频系统临时层事件先用纯字符串判断短路，不订阅 `typeWindowsChanged`、不常驻抓取视图树。转场瞬间列表滞后时才按需查一次 `rootInActiveWindow` 兜底，桌面空闲零查询。
+- 窗口列表按需查询：`getWindows()` 只在「疑似离开」「目标 App 事件前台核对」或「离开后目标 App 补发事件」时调用，`lastWindowCheck` 时间戳节流 800ms；高频系统临时层事件先用纯字符串判断短路，不订阅 `typeWindowsChanged`、不常驻抓取视图树。转场瞬间列表滞后时才按需查一次 `rootInActiveWindow` 兜底，桌面空闲零查询。
+- 桌面判定结合窗口 z 序：`getWindows()` 按从底到顶排列，桌面窗口位于所有应用窗口之上即判定回到桌面；既挡住 Home 退场动画中残留目标窗口把遮罩重新拉回桌面，也能在 Home 手势未派发桌面窗口事件时靠目标 App 残留事件核对出来，同时不会误伤控制中心 / 通知栏 / 音量面板覆盖。
 - `targets` / `enabled` / `editing` 缓存在内存，事件回调不读磁盘。
 - 结构（编辑态 / 颜色 / 条数）变化才重建 View，几何变化只走 `updateViewLayout`。
 - 隐藏时 `removeView` 彻底释放窗口，而非 `GONE` 留空壳；非目标应用时零 overlay 窗口、零合成层开销。
